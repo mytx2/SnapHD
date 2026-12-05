@@ -156,9 +156,18 @@ precision highp float;
 varying vec2 vTextureCoord;
 uniform samplerExternalOES sTexture;
 uniform int uColorMode;
+uniform int uHdrType;
+uniform vec2 uTexelSize;
 
 const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
-const vec3 AMBER = vec3(1.0, 0.965, 0.91);
+const vec3 WARM_HIGHLIGHT = vec3(1.0, 0.96, 0.90);
+const vec3 COOL_SHADOW = vec3(0.96, 0.98, 1.02);
+
+const mat3 BT2020_TO_BT709 = mat3(
+    1.660491, -0.124550, -0.018151,
+   -0.587641,  1.132900, -0.100579,
+   -0.072850, -0.008349,  1.118730
+);
 
 float lumaOf(vec3 c) {
     return dot(c, LUMA709);
@@ -185,9 +194,11 @@ vec3 smartVibrance(vec3 c, float amount) {
     return clamp(vec3(y) + (c - vec3(y)) * gain, 0.0, 1.0);
 }
 
-vec3 microContrast(vec3 c, float amount) {
-    vec3 s = c * c * (3.0 - 2.0 * c);
-    return mix(c, s, amount * 2.0);
+vec3 filmicContrast(vec3 c, float contrast, float toe) {
+    vec3 x = clamp(c, 0.0, 1.0);
+    x = max(x - vec3(toe), vec3(0.0)) / max(1.0 - toe, 0.001);
+    vec3 s = x * x * (3.0 - 2.0 * x);
+    return clamp(mix(x, s, contrast), 0.0, 1.0);
 }
 
 vec3 softShoulder(vec3 c, float k) {
@@ -195,8 +206,8 @@ vec3 softShoulder(vec3 c, float k) {
 }
 
 vec3 highlightShoulder(vec3 x) {
-    const float knee = 0.8;
-    const float xMax = 1.1;
+    const float knee = 0.80;
+    const float xMax = 1.35;
     const float rng = xMax - knee;
     const float span = 1.0 - knee;
     const float coef = (rng - span) / (rng * rng);
@@ -204,45 +215,116 @@ vec3 highlightShoulder(vec3 x) {
     return min(x, vec3(knee)) + t - coef * t * t;
 }
 
-vec3 oetfRec709(vec3 l) {
-    vec3 lo = l * 4.5;
-    vec3 hi = 1.099 * pow(max(l, vec3(0.0)), vec3(0.45)) - 0.099;
-    return mix(lo, hi, step(vec3(0.018), l));
+vec3 lumaSharpen(vec3 centerColor, vec3 rawCenter, vec2 uv, float amount) {
+    if (amount <= 0.001) return centerColor;
+    vec2 dx = vec2(uTexelSize.x, 0.0);
+    vec2 dy = vec2(0.0, uTexelSize.y);
+    float cL = lumaOf(rawCenter);
+    float nL = lumaOf(texture2D(sTexture, uv + dy).rgb);
+    float sL = lumaOf(texture2D(sTexture, uv - dy).rgb);
+    float eL = lumaOf(texture2D(sTexture, uv + dx).rgb);
+    float wL = lumaOf(texture2D(sTexture, uv - dx).rgb);
+    float blurL = (nL + sL + eL + wL) * 0.25;
+    float detail = cL - blurL;
+    float noiseGate = smoothstep(0.008, 0.030, abs(detail));
+    float outL = lumaOf(centerColor);
+    float shadowGuard = smoothstep(0.05, 0.20, outL);
+    float highlightGuard = 1.0 - smoothstep(0.86, 0.98, outL);
+    detail = clamp(detail, -0.075, 0.075) * noiseGate * shadowGuard * highlightGuard;
+    return clamp(centerColor + vec3(detail * amount), 0.0, 1.0);
+}
+
+float pqEotf(float v) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float p = pow(clamp(v, 0.0, 1.0), 1.0 / m2);
+    float n = max(p - c1, 0.0);
+    float d = max(c2 - c3 * p, 0.000001);
+    return 10000.0 * pow(n / d, 1.0 / m1);
+}
+
+float hlgEotf(float v) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    float x = clamp(v, 0.0, 1.0);
+    return x <= 0.5 ? (x * x) / 3.0 : (exp((x - c) / a) + b) / 12.0;
+}
+
+vec3 rec709Oetf(vec3 x) {
+    x = max(x, vec3(0.0));
+    vec3 low = 4.5 * x;
+    vec3 high = 1.099 * pow(x, vec3(0.45)) - 0.099;
+    return mix(low, high, step(vec3(0.018), x));
+}
+
+vec3 toneMap(vec3 linearNits) {
+    vec3 x = max(linearNits, vec3(0.0)) / 100.0;
+    float Y = dot(x, vec3(0.2627, 0.6780, 0.0593));
+    float mappedY = Y * (1.0 + Y / 16.0) / (1.0 + Y);
+    float scale = mappedY / max(Y, 0.00001);
+    return x * scale;
+}
+
+vec3 hdrToSdr(vec3 encoded, int hdrType) {
+    vec3 linear2020 = (hdrType == 1)
+        ? vec3(pqEotf(encoded.r), pqEotf(encoded.g), pqEotf(encoded.b))
+        : vec3(hlgEotf(encoded.r), hlgEotf(encoded.g), hlgEotf(encoded.b)) * 1000.0;
+    vec3 linear709 = max(BT2020_TO_BT709 * linear2020, vec3(0.0));
+    vec3 mapped = toneMap(linear709);
+    return clamp(rec709Oetf(mapped), 0.0, 1.0);
 }
 
 vec3 presetVivid(vec3 c) {
-    c = smartVibrance(c, 0.14);
-    c = microContrast(c, 0.08);
+    c = filmicContrast(c, 0.16, 0.014);
+    c = smartVibrance(c, 0.18);
     return clamp(c, 0.0, 1.0);
 }
 
 vec3 presetCinemaWarm(vec3 c) {
+    c = filmicContrast(c, 0.18, 0.016);
     float y = lumaOf(c);
-    float shadowW = 1.0 - smoothstep(0.0, 0.30, y);
-    c *= 1.0 - 0.035 * shadowW;
-    float highlightW = smoothstep(0.50, 1.0, lumaOf(c));
-    c = mix(c, c * AMBER, 0.075 * highlightW);
+    float shadowW = 1.0 - smoothstep(0.05, 0.35, y);
+    float highlightW = smoothstep(0.45, 0.95, y);
+    c = mix(c, c * COOL_SHADOW, 0.35 * shadowW);
+    c = mix(c, c * WARM_HIGHLIGHT, 0.14 * highlightW);
     c = softShoulder(c, 0.08);
-    return clamp(c, 0.0, 1.0);
+    return smartVibrance(c, 0.08);
 }
 
 vec3 presetLogRec709(vec3 c) {
-    vec3 normalized = max((c - 0.095) / (1.0 - 0.095), 0.0);
-    vec3 lin = pow(normalized, vec3(2.2));
-    lin = highlightShoulder(lin * 1.1);
-    vec3 v = oetfRec709(lin);
-    return smartVibrance(clamp(v, 0.0, 1.0), 0.28);
+    vec3 x = max((c - vec3(0.098)) / 0.81, vec3(0.0));
+    vec3 lin = (pow(vec3(15.5), x) - vec3(1.0)) / 7.2;
+    lin = max(BT2020_TO_BT709 * lin, vec3(0.0));
+    lin = highlightShoulder(lin);
+    vec3 v = rec709Oetf(lin);
+    v = filmicContrast(v, 0.14, 0.012);
+    return smartVibrance(v, 0.18);
 }
 
 void main() {
-    vec3 c = texture2D(sTexture, vTextureCoord).rgb;
-    if (uColorMode == 1) {
-        c = presetVivid(c);
-    } else if (uColorMode == 2) {
-        c = presetCinemaWarm(c);
-    } else if (uColorMode == 3) {
-        c = presetLogRec709(c);
+    vec3 encoded = texture2D(sTexture, vTextureCoord).rgb;
+    vec3 c;
+    float sharpAmount = 0.0;
+
+    if (uColorMode == 3) {
+        c = presetLogRec709(encoded);
+        sharpAmount = 0.40;
+    } else {
+        c = (uHdrType > 0) ? hdrToSdr(encoded, uHdrType) : encoded;
+        if (uColorMode == 1) {
+            c = presetVivid(c);
+            sharpAmount = 0.45;
+        } else if (uColorMode == 2) {
+            c = presetCinemaWarm(c);
+            sharpAmount = 0.30;
+        }
     }
+
+    c = lumaSharpen(c, encoded, vTextureCoord, sharpAmount);
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
@@ -263,10 +345,15 @@ varying vec2 vTextureCoord;
 uniform sampler2D uPrev;
 uniform sampler2D uCurr;
 uniform float uMix;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
 void main() {
-    vec3 a = texture2D(uPrev, vTextureCoord).rgb;
-    vec3 b = texture2D(uCurr, vTextureCoord).rgb;
-    gl_FragColor = vec4(mix(a, b, uMix), 1.0);
+    vec3 prevColor = texture2D(uPrev, vTextureCoord).rgb;
+    vec3 currColor = texture2D(uCurr, vTextureCoord).rgb;
+    float lumaDiff = abs(dot(currColor, LUMA) - dot(prevColor, LUMA));
+    float dynamicMix = mix(uMix, 0.95, smoothstep(0.04, 0.22, lumaDiff));
+    gl_FragColor = vec4(mix(prevColor, currColor, dynamicMix), 1.0);
 }
 """.trimIndent()
 
@@ -380,17 +467,13 @@ private class MotionBlendFbo(private val width: Int, private val height: Int) {
     fun drawBlend(vertices: FloatBuffer, texCoords: FloatBuffer, mix: Float) {
         if (currentIndex < 0 || previousIndex < 0) return
         GLES20.glUseProgram(program)
-
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[previousIndex])
         GLES20.glUniform1i(uPrevLoc, 0)
-
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[currentIndex])
         GLES20.glUniform1i(uCurrLoc, 1)
-
         GLES20.glUniform1f(uMixLoc, mix)
-
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 8, vertices)
         GLES20.glEnableVertexAttribArray(aTexCoordLoc)
@@ -398,7 +481,6 @@ private class MotionBlendFbo(private val width: Int, private val height: Int) {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTexCoordLoc)
-
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
@@ -836,7 +918,7 @@ private class TranscodeSession(
         const val MAX_IDLE_LOOPS = 1_000
         const val FRAME_WAIT_SECONDS = 5L
         const val EGL_RECORDABLE_ANDROID = 0x3142
-        const val MOTION_BLEND_MIX = 0.35f
+        const val MOTION_BLEND_MIX = 0.50f
         const val MOTION_BLEND_MIN_SOURCE_FPS = 45f
         const val NS_PER_SECOND = 1_000_000_000L
         val QUALCOMM_HINTS = listOf("qti", "qcom", "c2.qti", "omx.qcom")
@@ -849,12 +931,14 @@ private class TranscodeSession(
     private var videoStartUs = 0L
     private var durationUs = 0L
     private var sourceFps = 0f
+    private var hdrType = 0
+    private var isLogVideo = false
     private var lastReportedPercent = -2
 
     private var outWidth = 1080
     private var outHeight = 1920
     private var outFps = 30
-    private var bitRate = 20_000_000
+    private var bitRate = 14_000_000
     private var useMotionBlend = false
     private var toleranceNs = 0L
     private var timeBaseUs = 0L
@@ -890,6 +974,8 @@ private class TranscodeSession(
     private var uTexLoc = 0
     private var uSamplerLoc = 0
     private var uColorModeLoc = 0
+    private var uHdrTypeLoc = 0
+    private var uTexelSizeLoc = 0
     private var blendFbo: MotionBlendFbo? = null
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     private val quadTexCoords = GlUtil.createFloatBuffer(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
@@ -939,6 +1025,23 @@ private class TranscodeSession(
         val format = extractor.getTrackFormat(videoTrack)
         inputVideoFormat = format
 
+        val standard = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+            format.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+        } else {
+            0
+        }
+        val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+            format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+        } else {
+            0
+        }
+        hdrType = when (transfer) {
+            MediaFormat.COLOR_TRANSFER_ST2084 -> 1
+            MediaFormat.COLOR_TRANSFER_HLG -> 2
+            else -> 0
+        }
+        isLogVideo = (hdrType == 0 && standard == MediaFormat.COLOR_STANDARD_BT2020)
+
         val rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) {
             ((format.getInteger(MediaFormat.KEY_ROTATION) % 360) + 360) % 360
         } else {
@@ -983,7 +1086,8 @@ private class TranscodeSession(
 
         val safeTargetFps = if (options.targetFps >= 60) 60 else 30
         outFps = safeTargetFps
-        bitRate = if (outFps == 60) 30_000_000 else 20_000_000
+        bitRate = if (outFps == 60) 22_000_000 else 14_000_000
+
         useMotionBlend = options.enableMotionBlur &&
             sourceFps >= MOTION_BLEND_MIN_SOURCE_FPS &&
             safeTargetFps == 30
@@ -1133,6 +1237,10 @@ private class TranscodeSession(
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
         f.setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
         if (advanced) {
             f.setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
@@ -1140,11 +1248,11 @@ private class TranscodeSession(
             )
             f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
             f.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
-            f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
             f.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+            }
         }
         return f
     }
@@ -1241,6 +1349,8 @@ private class TranscodeSession(
         uTexLoc = GLES20.glGetUniformLocation(colorProgram, "uTexMatrix")
         uSamplerLoc = GLES20.glGetUniformLocation(colorProgram, "sTexture")
         uColorModeLoc = GLES20.glGetUniformLocation(colorProgram, "uColorMode")
+        uHdrTypeLoc = GLES20.glGetUniformLocation(colorProgram, "uHdrType")
+        uTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uTexelSize")
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -1277,11 +1387,22 @@ private class TranscodeSession(
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
+        val effectiveMode = if (
+            isLogVideo &&
+            (options.colorPreset == ColorPreset.SNAPHD_VIVID || options.colorPreset == ColorPreset.CINEMA_WARM)
+        ) {
+            ColorPreset.LOG_REC709.glMode
+        } else {
+            options.colorPreset.glMode
+        }
+
         GLES20.glUseProgram(colorProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glUniform1i(uSamplerLoc, 0)
-        GLES20.glUniform1i(uColorModeLoc, options.colorPreset.glMode)
+        GLES20.glUniform1i(uColorModeLoc, effectiveMode)
+        GLES20.glUniform1i(uHdrTypeLoc, hdrType)
+        GLES20.glUniform2f(uTexelSizeLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
         GLES20.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(uTexLoc, 1, false, texMatrix, 0)
 
