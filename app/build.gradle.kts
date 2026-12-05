@@ -5,18 +5,18 @@ plugins {
 
 android {
     namespace = "com.example.snaphq"
-    compileSdk = 34 // تم التعديل
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.example.snaphq"
         minSdk = 29
-        targetSdk = 34 // تم التعديل
+        targetSdk = 35
         versionCode = 1
-        versionName = "1.0"
+        versionName = "3.1"
     }
 
     buildTypes {
-        debug {
+        release {
             isMinifyEnabled = false
         }
     }
@@ -26,15 +26,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    lint {
-        abortOnError = false
-        checkReleaseBuilds = false
-    }
-}
-
-kotlin {
-    compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    kotlinOptions {
+        jvmTarget = "17"
     }
 }
 
