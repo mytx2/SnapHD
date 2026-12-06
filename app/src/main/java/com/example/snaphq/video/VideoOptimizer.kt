@@ -48,14 +48,14 @@ enum class ColorPreset(val glMode: Int) {
 }
 
 enum class ShareMode {
-    MEMORIES_OPEN_SNAP,
+    SAVE_ONLY,
     DIRECT_CHAT_SEND
 }
 
 data class OptimizeOptions(
     val targetFps: Int = 60,
     val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
-    val shareMode: ShareMode = ShareMode.MEMORIES_OPEN_SNAP
+    val shareMode: ShareMode = ShareMode.SAVE_ONLY
 )
 
 class VideoOptimizer(context: Context) {
@@ -125,11 +125,9 @@ class VideoOptimizer(context: Context) {
             }
 
             mainHandler.post {
-                if (allOutputs.isNotEmpty()) {
+                if (allOutputs.isNotEmpty() && options.shareMode == ShareMode.DIRECT_CHAT_SEND) {
                     try {
-                        if (options.shareMode == ShareMode.MEMORIES_OPEN_SNAP) {
-                            openSnapchatApp()
-                        } else if (allOutputs.size == 1) {
+                        if (allOutputs.size == 1) {
                             shareToSnapchat(allOutputs.first())
                         } else {
                             shareMultipleToSnapchat(allOutputs)
@@ -160,15 +158,6 @@ class VideoOptimizer(context: Context) {
                 }
             }
         )
-    }
-
-    fun openSnapchatApp() {
-        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(SNAPCHAT_PACKAGE)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        if (launchIntent != null) {
-            appContext.startActivity(launchIntent)
-        }
     }
 
     fun shareToSnapchat(videoUri: Uri) {
@@ -572,7 +561,6 @@ void main() {
     vec3 right  = fetchSdr(uv + vec2( uOutTexelSize.x, 0.0));
     vec3 blur   = (top + bottom + left + right) * 0.25;
 
-    // Night Clean: auto denoise & ease sharpening only on flat dark shadows
     float localDiff = max(max(abs(center.r - blur.r), abs(center.g - blur.g)), abs(center.b - blur.b));
     float blurLuma = lumaOf(blur);
     float darkMask = 1.0 - smoothstep(0.06, 0.22, blurLuma);
@@ -596,7 +584,6 @@ void main() {
         float totalSat = mix(vibBoost * V_SATURATION, 1.0 + (vibBoost * V_SATURATION - 1.0) * 0.55, sk);
         vec3 colored = mix(vec3(luma), sharpened, totalSat);
 
-        // Chroma-Safe guard: prevents 4:2:0 bleed only on hyper-saturated reds/blues
         float redExcess = colored.r - max(colored.g, colored.b);
         float blueExcess = colored.b - max(colored.r, colored.g);
         float extremeChroma = smoothstep(0.35, 0.72, max(redExcess, blueExcess));
@@ -607,7 +594,6 @@ void main() {
         outColor = clamp((colored - 0.5) * cFactor + 0.5, 0.0, 1.0);
     }
 
-    // Static Sky Banding Guard: deterministic spatial micro-dither only in smooth bright skies
     float flatSky = smoothstep(0.45, 0.75, lumaOf(outColor)) * (1.0 - smoothstep(0.005, 0.025, localDiff));
     float staticPattern = fract(dot(floor(gl_FragCoord.xy), vec2(0.5, 0.25))) - 0.375;
     outColor += staticPattern * (0.5 / 255.0) * flatSky;
