@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
 
     private var fps30RadioId = View.NO_ID
     private var fps60RadioId = View.NO_ID
-    private var memoriesShareId = View.NO_ID
+    private var saveOnlyId = View.NO_ID
     private var directShareId = View.NO_ID
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
         val shareMode = if (shareGroup.checkedRadioButtonId == directShareId) {
             ShareMode.DIRECT_CHAT_SEND
         } else {
-            ShareMode.MEMORIES_OPEN_SNAP
+            ShareMode.SAVE_ONLY
         }
         return OptimizeOptions(
             targetFps = fps,
@@ -184,10 +184,10 @@ class MainActivity : ComponentActivity() {
                         "تم حفظ ${outputs.size} مقاطع في Movies/SnapHD ✓"
                     }
                     val suffix = if (failedCount > 0) " (فشل $failedCount)" else ""
-                    statusText.text = if (options.shareMode == ShareMode.MEMORIES_OPEN_SNAP) {
-                        "$base$suffix — ارفع من Memories"
-                    } else {
+                    statusText.text = if (options.shareMode == ShareMode.DIRECT_CHAT_SEND) {
                         "$base$suffix — جارٍ الإرسال"
+                    } else {
+                        "$base$suffix"
                     }
                 }
             }
@@ -287,14 +287,14 @@ class MainActivity : ComponentActivity() {
         content.addView(card("نمط الألوان", presetGroup), matchWrap(0, 0, 0, dp(12)))
 
         shareGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
-        val memoriesRadio = styledRadio("حفظ للذكريات + فتح سناب (أعلى جودة)")
+        val saveOnlyRadio = styledRadio("حفظ في الاستوديو فقط (Movies/SnapHD)")
         val directRadio = styledRadio("مشاركة مباشرة للشات (قد يضغطه سناب)")
-        memoriesShareId = memoriesRadio.id
+        saveOnlyId = saveOnlyRadio.id
         directShareId = directRadio.id
-        shareGroup.addView(memoriesRadio, radioParams())
+        shareGroup.addView(saveOnlyRadio, radioParams())
         shareGroup.addView(directRadio, radioParams())
-        shareGroup.check(memoriesShareId)
-        content.addView(card("مسار الإرسال", shareGroup), matchWrap(0, 0, 0, dp(12)))
+        shareGroup.check(saveOnlyId)
+        content.addView(card("مسار الحفظ", shareGroup), matchWrap(0, 0, 0, dp(12)))
 
         pickButton = Button(this).apply {
             text = "اختيار فيديو أو أكثر من المعرض"
