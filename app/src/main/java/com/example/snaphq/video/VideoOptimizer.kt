@@ -48,8 +48,7 @@ enum class ColorPreset(val glMode: Int) {
 
 data class OptimizeOptions(
     val targetFps: Int = 30,
-    val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
-    val enableMotionBlur: Boolean = true
+    val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID
 )
 
 class VideoOptimizer(context: Context) {
@@ -158,7 +157,8 @@ uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;     // 0 = SDR, 1 = HDR10 (PQ), 2 = HLG
 uniform vec2 uTexelSize;  // (1/codedW, 1/codedH)
 
-const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA709  = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA2020 = vec3(0.2627, 0.6780, 0.0593);
 const mat3 BT2020_TO_BT709 = mat3(
     1.660491, -0.124550, -0.018151,
    -0.587641,  1.132900, -0.100579,
@@ -167,27 +167,36 @@ const mat3 BT2020_TO_BT709 = mat3(
 
 const float SNAP_LONG_SIDE = 1920.0;
 
-// Multi-scale radii in Snapchat 1080p pixel units
+// HDR -> SDR tone mapping
+const float HDR_REF_WHITE  = 203.0;
+const float TM_KNEE        = 0.80;
+const float HLG_PEAK_NITS  = 1000.0;
+const float HLG_OOTF_GAMMA = 1.2;
+
+// Detail radii in Snapchat 1080p pixel units (wide 9px band removed)
 const float R_FINE = 1.0;
 const float R_MED  = 3.5;
-const float R_LRG  = 9.0;
 
-// SNAPHD_VIVID anti-compression clarity & sharpening weights
-const float V_FINE = 0.28;
-const float V_MED  = 0.62;
-const float V_LRG  = 0.50;
-
-// NATURAL clean anti-compression weights
-const float N_FINE = 0.32;
+// SNAPHD_VIVID / NATURAL two-band detail weights
+const float V_FINE = 0.26;
+const float V_MED  = 0.52;
+const float N_FINE = 0.28;
 const float N_MED  = 0.22;
-const float N_LRG  = 0.10;
 
-const float BOOST_LIMIT = 0.15;
+const float BOOST_LIMIT = 0.12;
 const float CORING_LO   = 0.004;
 const float CORING_HI   = 0.018;
+const float CORING2_LO  = 0.002;
+const float CORING2_HI  = 0.010;
 
-const float V_CURVE_G   = 1.22;
-const float CURVE_PIVOT = 0.45;
+// Edge overshoot / ringing limiter (luma slack beyond local min/max)
+const float OVERSHOOT_ABS = 0.012;
+const float OVERSHOOT_REL = 0.10;
+const float OVERSHOOT_MAX = 0.040;
+
+// SNAPHD_VIVID tone curve: lift-only toe + gentle upper-mid punch (never darkens)
+const float V_TOE_LIFT  = 0.018;
+const float V_PUNCH     = 0.032;
 const float V_SAT_BASE  = 0.08;
 const float V_SAT_VIB   = 0.34;
 
@@ -211,10 +220,10 @@ float pqEotf(float v) {
     const float c1 = 0.8359375;
     const float c2 = 18.8515625;
     const float c3 = 18.6875;
-    float p = pow(clamp(v, 0.0, 1.0), 1.0 / m2);
+    float p = pow(clamp(v, 1e-4, 1.0), 1.0 / m2);
     float n = max(p - c1, 0.0);
-    float d = max(c2 - c3 * p, 0.000001);
-    return 10000.0 * pow(n / d, 1.0 / m1);
+    float d = max(c2 - c3 * p, 1e-6);
+    return 10000.0 * pow(max(n / d, 1e-4), 1.0 / m1);
 }
 
 float hlgEotf(float v) {
@@ -228,22 +237,30 @@ float hlgEotf(float v) {
 vec3 rec709Oetf(vec3 x) {
     x = max(x, vec3(0.0));
     vec3 low = 4.5 * x;
-    vec3 high = 1.099 * pow(x, vec3(0.45)) - 0.099;
+    vec3 high = 1.099 * pow(max(x, vec3(1e-4)), vec3(0.45)) - 0.099;
     return mix(low, high, step(vec3(0.018), x));
 }
 
 vec3 toneMap(vec3 linearNits) {
-    vec3 x = max(linearNits, vec3(0.0)) / 100.0;
-    float Y = dot(x, vec3(0.2627, 0.6780, 0.0593));
-    float mappedY = Y * (1.0 + Y / 16.0) / (1.0 + Y);
-    float scale = mappedY / max(Y, 0.00001);
-    return x * scale;
+    vec3 x = max(linearNits, vec3(0.0)) / HDR_REF_WHITE;
+    float Y = dot(x, LUMA709);
+    float t = max(Y - TM_KNEE, 0.0) / (1.0 - TM_KNEE);
+    float mappedY = min(Y, TM_KNEE) + (1.0 - TM_KNEE) * (t / (1.0 + t));
+    vec3 rgb = x * (mappedY / max(Y, 1e-5));
+    float mx = max(max(rgb.r, rgb.g), rgb.b);
+    float fit = (1.0 - mappedY) / max(mx - mappedY, 1e-5);
+    return mappedY + (rgb - mappedY) * min(fit, 1.0);
 }
 
 vec3 hdrToSdr(vec3 encoded, int hdrType) {
-    vec3 linear2020 = (hdrType == 1)
-        ? vec3(pqEotf(encoded.r), pqEotf(encoded.g), pqEotf(encoded.b))
-        : vec3(hlgEotf(encoded.r), hlgEotf(encoded.g), hlgEotf(encoded.b)) * 1000.0;
+    vec3 linear2020;
+    if (hdrType == 1) {
+        linear2020 = vec3(pqEotf(encoded.r), pqEotf(encoded.g), pqEotf(encoded.b));
+    } else {
+        vec3 scene = vec3(hlgEotf(encoded.r), hlgEotf(encoded.g), hlgEotf(encoded.b));
+        float Ys = dot(scene, LUMA2020);
+        linear2020 = scene * (HLG_PEAK_NITS * pow(max(Ys, 1e-4), HLG_OOTF_GAMMA - 1.0));
+    }
     vec3 linear709 = max(BT2020_TO_BT709 * linear2020, vec3(0.0));
     vec3 mapped = toneMap(linear709);
     return clamp(rec709Oetf(mapped), 0.0, 1.0);
@@ -254,43 +271,36 @@ vec3 fetchSdr(vec2 uv) {
     return (uHdrType > 0) ? hdrToSdr(raw, uHdrType) : raw;
 }
 
-vec3 ring4(vec2 uv, vec2 r) {
-    vec3 s = fetchSdr(uv + r * vec2( 0.7071,  0.7071));
-    s += fetchSdr(uv + r * vec2(-0.7071,  0.7071));
-    s += fetchSdr(uv + r * vec2(-0.7071, -0.7071));
-    s += fetchSdr(uv + r * vec2( 0.7071, -0.7071));
-    return s * 0.25;
+void tap(vec2 uv, inout vec3 sum, inout float lo, inout float hi) {
+    vec3 s = fetchSdr(uv);
+    sum += s;
+    float l = lumaOf(s);
+    lo = min(lo, l);
+    hi = max(hi, l);
 }
 
-vec3 ring8(vec2 uv, vec2 r) {
-    vec3 s = fetchSdr(uv + r * vec2( 1.0000,  0.0000));
-    s += fetchSdr(uv + r * vec2( 0.7071,  0.7071));
-    s += fetchSdr(uv + r * vec2( 0.0000,  1.0000));
-    s += fetchSdr(uv + r * vec2(-0.7071,  0.7071));
-    s += fetchSdr(uv + r * vec2(-1.0000,  0.0000));
-    s += fetchSdr(uv + r * vec2(-0.7071, -0.7071));
-    s += fetchSdr(uv + r * vec2( 0.0000, -1.0000));
-    s += fetchSdr(uv + r * vec2( 0.7071, -0.7071));
-    return s * 0.125;
+void ring4(vec2 uv, vec2 r, inout vec3 sum, inout float lo, inout float hi) {
+    tap(uv + r * vec2( 0.7071,  0.7071), sum, lo, hi);
+    tap(uv + r * vec2(-0.7071,  0.7071), sum, lo, hi);
+    tap(uv + r * vec2(-0.7071, -0.7071), sum, lo, hi);
+    tap(uv + r * vec2( 0.7071, -0.7071), sum, lo, hi);
 }
 
-vec3 ring8r(vec2 uv, vec2 r) {
-    vec3 s = fetchSdr(uv + r * vec2( 0.9239,  0.3827));
-    s += fetchSdr(uv + r * vec2( 0.3827,  0.9239));
-    s += fetchSdr(uv + r * vec2(-0.3827,  0.9239));
-    s += fetchSdr(uv + r * vec2(-0.9239,  0.3827));
-    s += fetchSdr(uv + r * vec2(-0.9239, -0.3827));
-    s += fetchSdr(uv + r * vec2(-0.3827, -0.9239));
-    s += fetchSdr(uv + r * vec2( 0.3827, -0.9239));
-    s += fetchSdr(uv + r * vec2( 0.9239, -0.3827));
-    return s * 0.125;
+void ring8(vec2 uv, vec2 r, inout vec3 sum, inout float lo, inout float hi) {
+    tap(uv + r * vec2( 1.0000,  0.0000), sum, lo, hi);
+    tap(uv + r * vec2( 0.7071,  0.7071), sum, lo, hi);
+    tap(uv + r * vec2( 0.0000,  1.0000), sum, lo, hi);
+    tap(uv + r * vec2(-0.7071,  0.7071), sum, lo, hi);
+    tap(uv + r * vec2(-1.0000,  0.0000), sum, lo, hi);
+    tap(uv + r * vec2(-0.7071, -0.7071), sum, lo, hi);
+    tap(uv + r * vec2( 0.0000, -1.0000), sum, lo, hi);
+    tap(uv + r * vec2( 0.7071, -0.7071), sum, lo, hi);
 }
 
-float contrastCurve(float y, float g) {
-    const float P = CURVE_PIVOT;
-    float lo = P * pow(max(y / P, 1e-4), g);
-    float hi = 1.0 - (1.0 - P) * pow(max((1.0 - y) / (1.0 - P), 1e-4), g);
-    return mix(lo, hi, step(P, y));
+float contrastCurve(float y) {
+    float toe   = V_TOE_LIFT * smoothstep(0.0, 0.06, y) * (1.0 - smoothstep(0.06, 0.38, y));
+    float punch = V_PUNCH * smoothstep(0.30, 0.62, y) * (1.0 - smoothstep(0.78, 1.0, y));
+    return y + toe + punch;
 }
 
 void main() {
@@ -301,37 +311,43 @@ void main() {
     float k = max(longSide / SNAP_LONG_SIDE, 1.0);
     vec2 px = uTexelSize * k;
 
-    vec3 c  = fetchSdr(uv);
-    vec3 bF = (c + ring4(uv,  px * R_FINE) * 4.0) / 5.0;
-    vec3 bM = (c + ring8(uv,  px * R_MED)  * 8.0) / 9.0;
-    vec3 bL = (c + ring8r(uv, px * R_LRG)  * 8.0) / 9.0;
+    vec3 c = fetchSdr(uv);
+    float Y = lumaOf(c);
+    float lo = Y;
+    float hi = Y;
 
-    float Y  = lumaOf(c);
+    vec3 s4 = vec3(0.0);
+    ring4(uv, px * R_FINE, s4, lo, hi);
+    vec3 s8 = vec3(0.0);
+    ring8(uv, px * R_MED, s8, lo, hi);
+
+    vec3 bF = (c + s4) / 5.0;
+    vec3 bM = (c + s8) / 9.0;
     float Yf = lumaOf(bF);
     float Ym = lumaOf(bM);
-    float Yl = lumaOf(bL);
 
-    float b1 = Y  - Yf;
+    float b1 = Y - Yf;
     float b2 = Yf - Ym;
-    float b3 = Ym - Yl;
     b1 *= smoothstep(CORING_LO, CORING_HI, abs(b1));
+    b2 *= smoothstep(CORING2_LO, CORING2_HI, abs(b2));
 
     float aF = vivid ? V_FINE : N_FINE;
     float aM = vivid ? V_MED  : N_MED;
-    float aL = vivid ? V_LRG  : N_LRG;
 
-    float boost = aF * b1 + aM * b2 + aL * b3;
+    float boost = aF * b1 + aM * b2;
     boost = boost / sqrt(1.0 + (boost * boost) / (BOOST_LIMIT * BOOST_LIMIT));
 
     float wTone = smoothstep(0.03, 0.18, Ym) * (1.0 - 0.6 * smoothstep(0.82, 0.98, Ym));
     float sk = skinMask(bM);
     float wSkin = 1.0 - (vivid ? 0.55 : 0.35) * sk;
 
-    float Y1 = clamp(Y + boost * wTone * wSkin, 0.0, 1.0);
+    float slack = min(OVERSHOOT_ABS + OVERSHOOT_REL * (hi - lo), OVERSHOOT_MAX);
+    float Y1 = clamp(Y + boost * wTone * wSkin, lo - slack, hi + slack);
+    Y1 = clamp(Y1, 0.0, 1.0);
 
     float Y2 = Y1;
     if (vivid) {
-        float curved = contrastCurve(Y1, V_CURVE_G);
+        float curved = contrastCurve(Y1);
         Y2 = mix(curved, Y1, 0.35 * sk);
     }
     Y2 = clamp(Y2, 0.0, 1.0);
@@ -349,38 +365,7 @@ void main() {
     t = min(t, min(min(tLo.r, tLo.g), tLo.b));
     vec3 o = vec3(Y2) + d * t;
 
-    float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    o += (n - 0.5) / 255.0;
-
     gl_FragColor = vec4(clamp(o, 0.0, 1.0), 1.0);
-}
-""".trimIndent()
-
-private val BLEND_VERTEX_SHADER = """
-attribute vec4 aPosition;
-attribute vec4 aTextureCoord;
-varying vec2 vTextureCoord;
-void main() {
-    gl_Position = aPosition;
-    vTextureCoord = aTextureCoord.xy;
-}
-""".trimIndent()
-
-private val BLEND_FRAGMENT_SHADER = """
-precision mediump float;
-varying vec2 vTextureCoord;
-uniform sampler2D uPrev;
-uniform sampler2D uCurr;
-uniform float uMix;
-
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-
-void main() {
-    vec3 prevColor = texture2D(uPrev, vTextureCoord).rgb;
-    vec3 currColor = texture2D(uCurr, vTextureCoord).rgb;
-    float lumaDiff = abs(dot(currColor, LUMA) - dot(prevColor, LUMA));
-    float dynamicMix = mix(uMix, 0.96, smoothstep(0.03, 0.18, lumaDiff));
-    gl_FragColor = vec4(mix(prevColor, currColor, dynamicMix), 1.0);
 }
 """.trimIndent()
 
@@ -428,96 +413,6 @@ private object GlUtil {
         buffer.put(values)
         buffer.position(0)
         return buffer
-    }
-}
-
-private class MotionBlendFbo(private val width: Int, private val height: Int) {
-
-    private val textures = IntArray(2)
-    private val framebuffers = IntArray(2)
-    private var program = 0
-    private var aPositionLoc = 0
-    private var aTexCoordLoc = 0
-    private var uPrevLoc = 0
-    private var uCurrLoc = 0
-    private var uMixLoc = 0
-    private var writeIndex = 0
-    private var currentIndex = -1
-    private var previousIndex = -1
-
-    fun init() {
-        GLES20.glGenTextures(2, textures, 0)
-        GLES20.glGenFramebuffers(2, framebuffers, 0)
-        for (i in 0..1) {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i])
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
-            )
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffers[i])
-            GLES20.glFramebufferTexture2D(
-                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D, textures[i], 0
-            )
-            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
-            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                throw RuntimeException("Motion blend FBO incomplete: 0x${Integer.toHexString(status)}")
-            }
-        }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-
-        program = GlUtil.createProgram(BLEND_VERTEX_SHADER, BLEND_FRAGMENT_SHADER)
-        aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition")
-        aTexCoordLoc = GLES20.glGetAttribLocation(program, "aTextureCoord")
-        uPrevLoc = GLES20.glGetUniformLocation(program, "uPrev")
-        uCurrLoc = GLES20.glGetUniformLocation(program, "uCurr")
-        uMixLoc = GLES20.glGetUniformLocation(program, "uMix")
-    }
-
-    fun beginFrame() {
-        writeIndex = if (currentIndex < 0) 0 else 1 - currentIndex
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffers[writeIndex])
-    }
-
-    fun endFrame() {
-        previousIndex = if (currentIndex < 0) writeIndex else currentIndex
-        currentIndex = writeIndex
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-    }
-
-    fun drawBlend(vertices: FloatBuffer, texCoords: FloatBuffer, mix: Float) {
-        if (currentIndex < 0 || previousIndex < 0) return
-        GLES20.glUseProgram(program)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[previousIndex])
-        GLES20.glUniform1i(uPrevLoc, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[currentIndex])
-        GLES20.glUniform1i(uCurrLoc, 1)
-        GLES20.glUniform1f(uMixLoc, mix)
-        GLES20.glEnableVertexAttribArray(aPositionLoc)
-        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 8, vertices)
-        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 8, texCoords)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glDisableVertexAttribArray(aPositionLoc)
-        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-    }
-
-    fun release() {
-        GLES20.glDeleteFramebuffers(2, framebuffers, 0)
-        GLES20.glDeleteTextures(2, textures, 0)
-        if (program != 0) GLES20.glDeleteProgram(program)
-        program = 0
     }
 }
 
@@ -971,8 +866,6 @@ private class TranscodeSession(
         const val MAX_IDLE_LOOPS = 1_000
         const val FRAME_WAIT_SECONDS = 5L
         const val EGL_RECORDABLE_ANDROID = 0x3142
-        const val MOTION_BLEND_MIX = 0.45f
-        const val MOTION_BLEND_MIN_SOURCE_FPS = 45f
         const val NS_PER_SECOND = 1_000_000_000L
         val QUALCOMM_HINTS = listOf("qti", "qcom", "c2.qti", "omx.qcom")
     }
@@ -983,7 +876,6 @@ private class TranscodeSession(
     private var audioSource: AudioSource? = null
     private var videoStartUs = 0L
     private var durationUs = 0L
-    private var sourceFps = 0f
     private var hdrType = 0
     private var lastReportedPercent = -2
 
@@ -993,8 +885,6 @@ private class TranscodeSession(
     private var outHeight = 1920
     private var outFps = 30
     private var bitRate = 8_500_000
-    private var useMotionBlend = false
-    private var toleranceNs = 0L
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1031,7 +921,6 @@ private class TranscodeSession(
     private var uColorModeLoc = 0
     private var uHdrTypeLoc = 0
     private var uTexelSizeLoc = 0
-    private var blendFbo: MotionBlendFbo? = null
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     private val quadTexCoords = GlUtil.createFloatBuffer(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
 
@@ -1105,16 +994,17 @@ private class TranscodeSession(
         val displayHeight = if (swap) codedWidth else codedHeight
 
         if (displayWidth > displayHeight) {
-            val scale = minOf(1920f / displayWidth.toFloat(), 1080f / displayHeight.toFloat())
+            val scale = minOf(1f, 1920f / displayWidth.toFloat(), 1080f / displayHeight.toFloat())
             outWidth = roundTo8((displayWidth * scale).roundToInt())
             outHeight = roundTo8((displayHeight * scale).roundToInt())
         } else if (displayHeight > displayWidth) {
-            val scale = minOf(1080f / displayWidth.toFloat(), 1920f / displayHeight.toFloat())
+            val scale = minOf(1f, 1080f / displayWidth.toFloat(), 1920f / displayHeight.toFloat())
             outWidth = roundTo8((displayWidth * scale).roundToInt())
             outHeight = roundTo8((displayHeight * scale).roundToInt())
         } else {
-            outWidth = 1080
-            outHeight = 1080
+            val side = roundTo8(minOf(displayWidth, 1080))
+            outWidth = side
+            outHeight = side
         }
 
         Matrix.setIdentityM(mvpMatrix, 0)
@@ -1123,56 +1013,9 @@ private class TranscodeSession(
         videoStartUs = extractor.sampleTime.coerceAtLeast(0L)
         durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
 
-        val formatFps = readFrameRate(format)
-        sourceFps = if (formatFps > 0f) formatFps else estimateFpsFromTimestamps(extractor, videoStartUs)
-
         val safeTargetFps = if (options.targetFps >= 60) 60 else 30
         outFps = safeTargetFps
         bitRate = if (outFps == 60) 12_500_000 else 8_500_000
-
-        useMotionBlend = options.enableMotionBlur &&
-            sourceFps >= MOTION_BLEND_MIN_SOURCE_FPS &&
-            safeTargetFps == 30
-
-        // 1/8 slot lookahead tolerance prevents low-light VFR boundary thrashing
-        toleranceNs = NS_PER_SECOND / (outFps * 8L)
-    }
-
-    private fun readFrameRate(format: MediaFormat): Float {
-        if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) return 0f
-        return try {
-            format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
-        } catch (e: Exception) {
-            try {
-                format.getFloat(MediaFormat.KEY_FRAME_RATE)
-            } catch (e2: Exception) {
-                0f
-            }
-        }
-    }
-
-    private fun estimateFpsFromTimestamps(extractor: MediaExtractor, startUs: Long): Float {
-        val times = ArrayList<Long>()
-        var count = 0
-        while (count < 24) {
-            val t = extractor.sampleTime
-            if (t < 0L) break
-            times.add(t)
-            if (!extractor.advance()) break
-            count++
-        }
-        extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        if (times.size < 3) return 0f
-        times.sort()
-        val deltas = ArrayList<Long>()
-        for (i in 1 until times.size) {
-            val d = times[i] - times[i - 1]
-            if (d > 0L) deltas.add(d)
-        }
-        if (deltas.isEmpty()) return 0f
-        deltas.sort()
-        val median = deltas[deltas.size / 2]
-        return (1_000_000f / median.toFloat()).coerceIn(0f, 240f)
     }
 
     private fun prepareAudio() {
@@ -1305,18 +1148,53 @@ private class TranscodeSession(
         return f
     }
 
-    private fun createEncoder() {
-        var codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        try {
-            codec.configure(buildEncoderFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            codec.release()
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            codec.configure(buildEncoderFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+    private fun isHardwareEncoderInfo(info: MediaCodecInfo): Boolean {
+        if (!info.isEncoder) return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            !info.isAlias && info.isHardwareAccelerated && !info.isSoftwareOnly
+        } else {
+            !isSoftwareCodec(info)
         }
-        encoder = codec
-        encoderInputSurface = codec.createInputSurface()
-        codec.start()
+    }
+
+    private fun createEncoder() {
+        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+        val candidates = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            .filter { isHardwareEncoderInfo(it) }
+            .filter { info -> info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
+            .sortedBy { if (isQualcommCodec(it.name)) 0 else 1 }
+
+        for (info in candidates) {
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createByCodecName(info.name)
+                try {
+                    codec.configure(buildEncoderFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (e: Exception) {
+                    codec.reset()
+                    codec.configure(buildEncoderFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+                val surface = codec.createInputSurface()
+                codec.start()
+                encoder = codec
+                encoderInputSurface = surface
+                return
+            } catch (e: Exception) {
+                try { codec?.release() } catch (_: Exception) {}
+            }
+        }
+
+        var fallback = MediaCodec.createEncoderByType(mime)
+        try {
+            fallback.configure(buildEncoderFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            fallback.release()
+            fallback = MediaCodec.createEncoderByType(mime)
+            fallback.configure(buildEncoderFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+        encoder = fallback
+        encoderInputSurface = fallback.createInputSurface()
+        fallback.start()
     }
 
     private fun drainVideoEncoder(endOfStream: Boolean) {
@@ -1422,12 +1300,6 @@ private class TranscodeSession(
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
-
-        if (useMotionBlend) {
-            val fbo = MotionBlendFbo(outWidth, outHeight)
-            fbo.init()
-            blendFbo = fbo
-        }
     }
 
     private fun drawColorPass() {
@@ -1662,17 +1534,10 @@ private class TranscodeSession(
             audioSource?.skipBefore(frameUs)
         }
 
-        val fbo = blendFbo
-        if (fbo != null) {
-            fbo.beginFrame()
-            drawColorPass()
-            fbo.endFrame()
-        }
-
         val relativeNs = (frameUs - gridOriginUs).coerceAtLeast(0L) * 1_000L
-        while (true) {
+        val targetSlot = Math.round(relativeNs.toDouble() * outFps / NS_PER_SECOND).toLong()
+        while (emittedFrames <= targetSlot) {
             val gridNs = emittedFrames * NS_PER_SECOND / outFps
-            if (gridNs > relativeNs + toleranceNs) break
             emitFrame(gridNs)
             emittedFrames++
         }
@@ -1682,14 +1547,7 @@ private class TranscodeSession(
     private fun emitFrame(gridNs: Long) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, outWidth, outHeight)
-        val fbo = blendFbo
-        if (fbo != null) {
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            fbo.drawBlend(quadVertices, quadTexCoords, MOTION_BLEND_MIX)
-        } else {
-            drawColorPass()
-        }
+        drawColorPass()
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         drainVideoEncoder(false)
@@ -1716,8 +1574,6 @@ private class TranscodeSession(
         try { encoder?.release() } catch (ignored: Exception) {}
         encoder = null
 
-        try { blendFbo?.release() } catch (ignored: Exception) {}
-        blendFbo = null
         try {
             if (colorProgram != 0) GLES20.glDeleteProgram(colorProgram)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
