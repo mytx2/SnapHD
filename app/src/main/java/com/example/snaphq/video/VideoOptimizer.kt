@@ -153,9 +153,10 @@ precision highp float;
 
 varying vec2 vTextureCoord;
 uniform samplerExternalOES sTexture;
-uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
-uniform int uHdrType;     // 0 = SDR, 1 = HDR10 (PQ), 2 = HLG
-uniform vec2 uTexelSize;  // (1/codedW, 1/codedH)
+uniform int uColorMode;      // 0 = NATURAL, 1 = SNAPHD_VIVID
+uniform int uHdrType;        // 0 = SDR (or HW tone-mapped), 1 = HDR10 (PQ), 2 = HLG
+uniform vec2 uTexelSize;     // (1/codedW, 1/codedH)
+uniform vec2 uOutTexelSize;  // (1/outW, 1/outH)
 
 const vec3 LUMA709  = vec3(0.2126, 0.7152, 0.0722);
 const vec3 LUMA2020 = vec3(0.2627, 0.6780, 0.0593);
@@ -165,40 +166,17 @@ const mat3 BT2020_TO_BT709 = mat3(
    -0.072850, -0.008349,  1.118730
 );
 
-const float SNAP_LONG_SIDE = 1920.0;
-
-// HDR -> SDR tone mapping
 const float HDR_REF_WHITE  = 203.0;
 const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-// Detail radii in Snapchat 1080p pixel units
-const float R_FINE = 1.0;
-const float R_MED  = 3.5;
-
-// Tuned two-band detail weights for 4:2:0 survival
-const float V_FINE = 0.28;
-const float V_MED  = 0.56;
-const float N_FINE = 0.28;
-const float N_MED  = 0.22;
-
-const float BOOST_LIMIT = 0.14;
-const float CORING_LO   = 0.004;
-const float CORING_HI   = 0.018;
-const float CORING2_LO  = 0.002;
-const float CORING2_HI  = 0.010;
-
-// Edge overshoot / ringing limiter
-const float OVERSHOOT_ABS = 0.012;
-const float OVERSHOOT_REL = 0.10;
-const float OVERSHOOT_MAX = 0.040;
-
-// SNAPHD_VIVID tone curve: deep shadow protection + crisp mid punch
-const float V_TOE_LIFT  = 0.015;
-const float V_PUNCH     = 0.028;
-const float V_SAT_BASE  = 0.10;
-const float V_SAT_VIB   = 0.36;
+// Proven SnapHD punch + sharpness (from Media3 SharpenEffect)
+const float V_SHARPEN    = 0.40;
+const float N_SHARPEN    = 0.24;
+const float V_VIBRANCE   = 0.24;
+const float V_SATURATION = 1.12;
+const float V_CONTRAST   = 1.06;
 
 float lumaOf(vec3 c) {
     return dot(c, LUMA709);
@@ -271,9 +249,10 @@ vec3 fetchSdr(vec2 uv) {
     return (uHdrType > 0) ? hdrToSdr(raw, uHdrType) : raw;
 }
 
-// 4-tap supersampled downscale for >1080p sources (preserves 4K optical detail, cuts aliasing)
-vec3 fetchCenter(vec2 uv, float k) {
-    if (k <= 1.25) return fetchSdr(uv);
+vec3 fetchCenter(vec2 uv) {
+    if (uTexelSize.x >= uOutTexelSize.x * 0.8) {
+        return fetchSdr(uv);
+    }
     vec2 h = uTexelSize * 0.5;
     vec3 s = fetchSdr(uv + vec2(-h.x, -h.y));
     s += fetchSdr(uv + vec2( h.x, -h.y));
@@ -282,109 +261,44 @@ vec3 fetchCenter(vec2 uv, float k) {
     return s * 0.25;
 }
 
-void tap(vec2 uv, inout vec3 sum, inout float lo, inout float hi) {
-    vec3 s = fetchSdr(uv);
-    sum += s;
-    float l = lumaOf(s);
-    lo = min(lo, l);
-    hi = max(hi, l);
-}
-
-void ring4(vec2 uv, vec2 r, inout vec3 sum, inout float lo, inout float hi) {
-    tap(uv + r * vec2( 0.7071,  0.7071), sum, lo, hi);
-    tap(uv + r * vec2(-0.7071,  0.7071), sum, lo, hi);
-    tap(uv + r * vec2(-0.7071, -0.7071), sum, lo, hi);
-    tap(uv + r * vec2( 0.7071, -0.7071), sum, lo, hi);
-}
-
-void ring8(vec2 uv, vec2 r, inout vec3 sum, inout float lo, inout float hi) {
-    tap(uv + r * vec2( 1.0000,  0.0000), sum, lo, hi);
-    tap(uv + r * vec2( 0.7071,  0.7071), sum, lo, hi);
-    tap(uv + r * vec2( 0.0000,  1.0000), sum, lo, hi);
-    tap(uv + r * vec2(-0.7071,  0.7071), sum, lo, hi);
-    tap(uv + r * vec2(-1.0000,  0.0000), sum, lo, hi);
-    tap(uv + r * vec2(-0.7071, -0.7071), sum, lo, hi);
-    tap(uv + r * vec2( 0.0000, -1.0000), sum, lo, hi);
-    tap(uv + r * vec2( 0.7071, -0.7071), sum, lo, hi);
-}
-
-float contrastCurve(float y) {
-    float toe   = V_TOE_LIFT * smoothstep(0.0, 0.06, y) * (1.0 - smoothstep(0.06, 0.38, y));
-    float punch = V_PUNCH * smoothstep(0.30, 0.62, y) * (1.0 - smoothstep(0.78, 1.0, y));
-    return y + toe + punch;
-}
-
 void main() {
     vec2 uv = vTextureCoord;
     bool vivid = (uColorMode == 1);
 
-    float longSide = 1.0 / min(uTexelSize.x, uTexelSize.y);
-    float k = max(longSide / SNAP_LONG_SIDE, 1.0);
-    vec2 px = uTexelSize * k;
+    vec3 center = fetchCenter(uv);
+    vec3 top    = fetchSdr(uv + vec2(0.0, -uOutTexelSize.y));
+    vec3 bottom = fetchSdr(uv + vec2(0.0,  uOutTexelSize.y));
+    vec3 left   = fetchSdr(uv + vec2(-uOutTexelSize.x, 0.0));
+    vec3 right  = fetchSdr(uv + vec2( uOutTexelSize.x, 0.0));
+    vec3 blur   = (top + bottom + left + right) * 0.25;
 
-    vec3 c = fetchCenter(uv, k);
-    float Y = lumaOf(c);
-    float lo = Y;
-    float hi = Y;
+    float sk = skinMask(blur);
+    float sharpAmt = vivid ? V_SHARPEN : N_SHARPEN;
+    sharpAmt *= (1.0 - 0.30 * sk);
 
-    vec3 s4 = vec3(0.0);
-    ring4(uv, px * R_FINE, s4, lo, hi);
-    vec3 s8 = vec3(0.0);
-    ring8(uv, px * R_MED, s8, lo, hi);
+    vec3 diff = center - blur;
+    vec3 sharpened = clamp(center + diff * sharpAmt, 0.0, 1.0);
 
-    vec3 bF = (c + s4) / 5.0;
-    vec3 bM = (c + s8) / 9.0;
-    float Yf = lumaOf(bF);
-    float Ym = lumaOf(bM);
-
-    // Edge-aware shadow denoise: cleans grain in flat/dark areas without touching real edges
-    float edgeRange = hi - lo;
-    float flatMask = 1.0 - smoothstep(0.025, 0.095, edgeRange);
-    float shadowMask = 1.0 - smoothstep(0.18, 0.48, Y);
-    float denoiseW = (vivid ? 0.38 : 0.25) * flatMask * shadowMask;
-    vec3 cClean = mix(c, bF, denoiseW);
-    float Yc = mix(Y, Yf, denoiseW);
-
-    float b1 = Y - Yf;
-    float b2 = Yf - Ym;
-    b1 *= smoothstep(CORING_LO, CORING_HI, abs(b1));
-    b2 *= smoothstep(CORING2_LO, CORING2_HI, abs(b2));
-
-    float aF = vivid ? V_FINE : N_FINE;
-    float aM = vivid ? V_MED  : N_MED;
-
-    float boost = aF * b1 + aM * b2;
-    boost = boost / sqrt(1.0 + (boost * boost) / (BOOST_LIMIT * BOOST_LIMIT));
-
-    float wTone = smoothstep(0.03, 0.18, Ym) * (1.0 - 0.6 * smoothstep(0.82, 0.98, Ym));
-    float sk = skinMask(bM);
-    float wSkin = 1.0 - (vivid ? 0.55 : 0.35) * sk;
-
-    float slack = min(OVERSHOOT_ABS + OVERSHOOT_REL * edgeRange, OVERSHOOT_MAX);
-    float Y1 = clamp(Yc + boost * wTone * wSkin, lo - slack, hi + slack);
-    Y1 = clamp(Y1, 0.0, 1.0);
-
-    float Y2 = Y1;
-    if (vivid) {
-        float curved = contrastCurve(Y1);
-        Y2 = mix(curved, Y1, 0.35 * sk);
+    if (!vivid) {
+        gl_FragColor = vec4(sharpened, 1.0);
+        return;
     }
-    Y2 = clamp(Y2, 0.0, 1.0);
 
-    vec3 d = cClean - Yc;
-    float chroma = max(max(d.r, d.g), d.b) - min(min(d.r, d.g), d.b);
-    float vib = 1.0 - smoothstep(0.10, 0.45, chroma);
-    float satGain = vivid ? (1.0 + V_SAT_BASE + V_SAT_VIB * vib) : 1.0;
-    satGain = 1.0 + (satGain - 1.0) * (1.0 - 0.85 * sk);
-    d *= satGain;
+    float luma = lumaOf(sharpened);
+    float maxChannel = max(sharpened.r, max(sharpened.g, sharpened.b));
+    float minChannel = min(sharpened.r, min(sharpened.g, sharpened.b));
+    float sat = maxChannel - minChannel;
 
-    vec3 tHi = (1.0 - Y2) / max(d, vec3(1e-5));
-    vec3 tLo = Y2 / max(-d, vec3(1e-5));
-    float t = min(1.0, min(min(tHi.r, tHi.g), tHi.b));
-    t = min(t, min(min(tLo.r, tLo.g), tLo.b));
-    vec3 o = vec3(Y2) + d * t;
+    float vibBoost = 1.0 + V_VIBRANCE * (1.0 - sat);
+    float totalSat = mix(vibBoost * V_SATURATION, 1.0 + (vibBoost * V_SATURATION - 1.0) * 0.55, sk);
+    vec3 colored = mix(vec3(luma), sharpened, totalSat);
 
-    gl_FragColor = vec4(clamp(o, 0.0, 1.0), 1.0);
+    // Clean linear contrast punch with gentle shadow guard
+    float shadowGuard = smoothstep(0.02, 0.14, luma);
+    float cFactor = mix(1.0, V_CONTRAST, shadowGuard);
+    colored = clamp((colored - 0.5) * cFactor + 0.5, 0.0, 1.0);
+
+    gl_FragColor = vec4(colored, 1.0);
 }
 """.trimIndent()
 
@@ -940,6 +854,7 @@ private class TranscodeSession(
     private var uColorModeLoc = 0
     private var uHdrTypeLoc = 0
     private var uTexelSizeLoc = 0
+    private var uOutTexelSizeLoc = 0
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     private val quadTexCoords = GlUtil.createFloatBuffer(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
 
@@ -1140,7 +1055,7 @@ private class TranscodeSession(
         )
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
         f.setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
         f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
         f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
@@ -1296,6 +1211,7 @@ private class TranscodeSession(
         uColorModeLoc = GLES20.glGetUniformLocation(colorProgram, "uColorMode")
         uHdrTypeLoc = GLES20.glGetUniformLocation(colorProgram, "uHdrType")
         uTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uTexelSize")
+        uOutTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uOutTexelSize")
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -1337,6 +1253,11 @@ private class TranscodeSession(
             1f / codedWidth.coerceAtLeast(1).toFloat(),
             1f / codedHeight.coerceAtLeast(1).toFloat()
         )
+        GLES20.glUniform2f(
+            uOutTexelSizeLoc,
+            1f / outWidth.coerceAtLeast(1).toFloat(),
+            1f / outHeight.coerceAtLeast(1).toFloat()
+        )
         GLES20.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(uTexLoc, 1, false, texMatrix, 0)
 
@@ -1373,6 +1294,12 @@ private class TranscodeSession(
                 } catch (ignored: Exception) {
                 }
             }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hdrType > 0) {
+            clean.setInteger(
+                MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+            )
         }
         val declaredMax = if (src.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
             src.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
@@ -1513,7 +1440,17 @@ private class TranscodeSession(
             }
 
             val outIdx = dec.dequeueOutputBuffer(info, TIMEOUT_US)
-            if (outIdx >= 0) {
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val outFmt = dec.outputFormat
+                if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    val outTransfer = outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                    hdrType = when (outTransfer) {
+                        MediaFormat.COLOR_TRANSFER_ST2084 -> 1
+                        MediaFormat.COLOR_TRANSFER_HLG -> 2
+                        else -> 0
+                    }
+                }
+            } else if (outIdx >= 0) {
                 idleLoops = 0
                 val render = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                 if (render) {
