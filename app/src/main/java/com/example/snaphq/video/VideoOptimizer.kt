@@ -173,32 +173,32 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-// Detail radii in Snapchat 1080p pixel units (wide 9px band removed)
+// Detail radii in Snapchat 1080p pixel units
 const float R_FINE = 1.0;
 const float R_MED  = 3.5;
 
-// SNAPHD_VIVID / NATURAL two-band detail weights
-const float V_FINE = 0.26;
-const float V_MED  = 0.52;
+// Tuned two-band detail weights for 4:2:0 survival
+const float V_FINE = 0.28;
+const float V_MED  = 0.56;
 const float N_FINE = 0.28;
 const float N_MED  = 0.22;
 
-const float BOOST_LIMIT = 0.12;
+const float BOOST_LIMIT = 0.14;
 const float CORING_LO   = 0.004;
 const float CORING_HI   = 0.018;
 const float CORING2_LO  = 0.002;
 const float CORING2_HI  = 0.010;
 
-// Edge overshoot / ringing limiter (luma slack beyond local min/max)
+// Edge overshoot / ringing limiter
 const float OVERSHOOT_ABS = 0.012;
 const float OVERSHOOT_REL = 0.10;
 const float OVERSHOOT_MAX = 0.040;
 
-// SNAPHD_VIVID tone curve: lift-only toe + gentle upper-mid punch (never darkens)
-const float V_TOE_LIFT  = 0.018;
-const float V_PUNCH     = 0.032;
-const float V_SAT_BASE  = 0.08;
-const float V_SAT_VIB   = 0.34;
+// SNAPHD_VIVID tone curve: deep shadow protection + crisp mid punch
+const float V_TOE_LIFT  = 0.015;
+const float V_PUNCH     = 0.028;
+const float V_SAT_BASE  = 0.10;
+const float V_SAT_VIB   = 0.36;
 
 float lumaOf(vec3 c) {
     return dot(c, LUMA709);
