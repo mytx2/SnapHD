@@ -226,9 +226,7 @@ class MainActivity : ComponentActivity() {
         presetGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
         val presets = listOf(
             "طبيعي خام" to ColorPreset.NATURAL,
-            "SnapHD الذكي" to ColorPreset.SNAPHD_VIVID,
-            "سينمائي دافئ" to ColorPreset.CINEMA_WARM,
-            "تصوير LOG" to ColorPreset.LOG_REC709
+            "SnapHD الذكي" to ColorPreset.SNAPHD_VIVID
         )
         var defaultPresetId = View.NO_ID
         for ((label, preset) in presets) {
