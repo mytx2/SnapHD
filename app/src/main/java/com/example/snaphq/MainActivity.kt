@@ -19,7 +19,6 @@ import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -43,13 +42,12 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var platformGroup: RadioGroup
     private lateinit var presetGroup: RadioGroup
-    private lateinit var motionSwitch: Switch
     private lateinit var pickButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
 
-    private var snapchatRadioId = View.NO_ID
-    private var instagramRadioId = View.NO_ID
+    private var fps30RadioId = View.NO_ID
+    private var fps60RadioId = View.NO_ID
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
 
@@ -100,12 +98,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun currentOptions(): OptimizeOptions {
-        val fps = if (platformGroup.checkedRadioButtonId == instagramRadioId) 60 else 30
+        val fps = if (platformGroup.checkedRadioButtonId == fps60RadioId) 60 else 30
         val preset = presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
         return OptimizeOptions(
             targetFps = fps,
-            colorPreset = preset,
-            enableMotionBlur = motionSwitch.isChecked
+            colorPreset = preset
         )
     }
 
@@ -159,9 +156,6 @@ class MainActivity : ComponentActivity() {
         pickButton.alpha = if (idle) 1f else 0.5f
         setGroupEnabled(platformGroup, idle)
         setGroupEnabled(presetGroup, idle)
-        val blurApplicable = platformGroup.checkedRadioButtonId == snapchatRadioId
-        motionSwitch.isEnabled = idle && blurApplicable
-        motionSwitch.alpha = if (motionSwitch.isEnabled) 1f else 0.5f
     }
 
     private fun setGroupEnabled(group: RadioGroup, enabled: Boolean) {
@@ -213,15 +207,14 @@ class MainActivity : ComponentActivity() {
         }, matchWrap(0, 0, 0, dp(18)))
 
         platformGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
-        val snapchatRadio = styledRadio("سناب شات (1080p 30fps)")
-        val instagramRadio = styledRadio("إنستقرام / تيك توك (1080p 60fps)")
-        snapchatRadioId = snapchatRadio.id
-        instagramRadioId = instagramRadio.id
-        platformGroup.addView(snapchatRadio, radioParams())
-        platformGroup.addView(instagramRadio, radioParams())
-        platformGroup.check(snapchatRadioId)
-        platformGroup.setOnCheckedChangeListener { _, _ -> refreshControls() }
-        content.addView(card("وضع المنصة", platformGroup), matchWrap(0, 0, 0, dp(12)))
+        val fps30Radio = styledRadio("سناب شات قياسي (1080p 30fps)")
+        val fps60Radio = styledRadio("سلاسة فائقة (1080p 60fps)")
+        fps30RadioId = fps30Radio.id
+        fps60RadioId = fps60Radio.id
+        platformGroup.addView(fps30Radio, radioParams())
+        platformGroup.addView(fps60Radio, radioParams())
+        platformGroup.check(fps60RadioId)
+        content.addView(card("معدل الإطارات", platformGroup), matchWrap(0, 0, 0, dp(12)))
 
         presetGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
         val presets = listOf(
@@ -237,23 +230,6 @@ class MainActivity : ComponentActivity() {
         }
         presetGroup.check(defaultPresetId)
         content.addView(card("نمط الألوان", presetGroup), matchWrap(0, 0, 0, dp(12)))
-
-        motionSwitch = Switch(this).apply {
-            text = "نعومة الحركة السينمائية (48/60→30)"
-            setTextColor(COLOR_TEXT)
-            textSize = 15f
-            isChecked = true
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-            thumbTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(COLOR_ACCENT, Color.parseColor("#9AA3B5"))
-            )
-            trackTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Color.parseColor("#80FFFC00"), COLOR_TRACK)
-            )
-        }
-        content.addView(card("الحركة", motionSwitch), matchWrap(0, 0, 0, dp(12)))
 
         pickButton = Button(this).apply {
             text = "اختيار فيديو من المعرض"
@@ -301,7 +277,7 @@ class MainActivity : ComponentActivity() {
         content.addView(actionCard, matchWrap(0, 0, 0, dp(12)))
 
         content.addView(TextView(this).apply {
-            text = "يُحفظ الفيديو الناتج في Movies/SnapHD"
+            text = "يُحفظ الفيديو الناتج في Movies/SnapHD (ارفع من Memories لأعلى جودة)"
             setTextColor(COLOR_TEXT_DIM)
             textSize = 12f
             gravity = Gravity.CENTER
