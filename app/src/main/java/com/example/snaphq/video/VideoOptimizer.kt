@@ -31,6 +31,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.Surface
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -46,9 +47,15 @@ enum class ColorPreset(val glMode: Int) {
     SNAPHD_VIVID(1)
 }
 
+enum class ShareMode {
+    MEMORIES_OPEN_SNAP,
+    DIRECT_CHAT_SEND
+}
+
 data class OptimizeOptions(
-    val targetFps: Int = 30,
-    val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID
+    val targetFps: Int = 60,
+    val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
+    val shareMode: ShareMode = ShareMode.MEMORIES_OPEN_SNAP
 )
 
 class VideoOptimizer(context: Context) {
@@ -76,10 +83,61 @@ class VideoOptimizer(context: Context) {
                     mainHandler.post { callback.onProgress(percent) }
                 }
                 val savedUri = session.execute()
-                mainHandler.post { callback.onSuccess(savedUri) }
+                val finalUris = Mp4Splitter.splitIfNeeded(appContext, savedUri)
+                mainHandler.post { callback.onSuccess(finalUris.first()) }
             } catch (t: Throwable) {
                 val error: Exception = if (t is Exception) t else RuntimeException(t)
                 mainHandler.post { callback.onError(error) }
+            }
+        }
+    }
+
+    fun optimizeBatch(
+        sourceUris: List<Uri>,
+        options: OptimizeOptions = OptimizeOptions(),
+        onProgress: (videoIndex: Int, total: Int, percent: Int) -> Unit = { _, _, _ -> },
+        onItemError: (uri: Uri, error: Exception) -> Unit = { _, _ -> },
+        onComplete: (outputs: List<Uri>, failedCount: Int) -> Unit = { _, _ -> }
+    ) {
+        if (sourceUris.isEmpty()) {
+            onComplete(emptyList(), 0)
+            return
+        }
+        executor.execute {
+            val allOutputs = ArrayList<Uri>()
+            var failedCount = 0
+            val total = sourceUris.size
+
+            for ((idx, sourceUri) in sourceUris.withIndex()) {
+                val humanIndex = idx + 1
+                try {
+                    val session = TranscodeSession(appContext, sourceUri, options) { percent ->
+                        mainHandler.post { onProgress(humanIndex, total, percent.coerceIn(0, 100)) }
+                    }
+                    val savedUri = session.execute()
+                    val parts = Mp4Splitter.splitIfNeeded(appContext, savedUri)
+                    allOutputs.addAll(parts)
+                } catch (t: Throwable) {
+                    failedCount++
+                    val err: Exception = if (t is Exception) t else RuntimeException(t)
+                    mainHandler.post { onItemError(sourceUri, err) }
+                }
+            }
+
+            mainHandler.post {
+                if (allOutputs.isNotEmpty()) {
+                    try {
+                        if (options.shareMode == ShareMode.MEMORIES_OPEN_SNAP) {
+                            openSnapchatApp()
+                        } else if (allOutputs.size == 1) {
+                            shareToSnapchat(allOutputs.first())
+                        } else {
+                            shareMultipleToSnapchat(allOutputs)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                onComplete(allOutputs.toList(), failedCount)
             }
         }
     }
@@ -91,24 +149,26 @@ class VideoOptimizer(context: Context) {
         onError: (Exception) -> Unit = {},
         onSuccess: (Uri) -> Unit = {}
     ) {
-        optimize(sourceUri, options, object : Callback {
-            override fun onProgress(percent: Int) {
-                onProgress.invoke(percent)
-            }
-
-            override fun onSuccess(savedUri: Uri) {
-                onSuccess.invoke(savedUri)
-                try {
-                    shareToSnapchat(savedUri)
-                } catch (e: Exception) {
-                    onError.invoke(e)
+        optimizeBatch(
+            sourceUris = listOf(sourceUri),
+            options = options,
+            onProgress = { _, _, percent -> onProgress.invoke(percent) },
+            onItemError = { _, error -> onError.invoke(error) },
+            onComplete = { outputs, _ ->
+                if (outputs.isNotEmpty()) {
+                    onSuccess.invoke(outputs.first())
                 }
             }
+        )
+    }
 
-            override fun onError(exception: Exception) {
-                onError.invoke(exception)
-            }
-        })
+    fun openSnapchatApp() {
+        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(SNAPCHAT_PACKAGE)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (launchIntent != null) {
+            appContext.startActivity(launchIntent)
+        }
     }
 
     fun shareToSnapchat(videoUri: Uri) {
@@ -130,8 +190,249 @@ class VideoOptimizer(context: Context) {
         }
     }
 
+    fun shareMultipleToSnapchat(videoUris: List<Uri>) {
+        if (videoUris.isEmpty()) return
+        if (videoUris.size == 1) {
+            shareToSnapchat(videoUris.first())
+            return
+        }
+        val list = ArrayList<Uri>(videoUris)
+        val clip = ClipData.newRawUri("SnapHD", list.first()).apply {
+            for (i in 1 until list.size) {
+                addItem(ClipData.Item(list[i]))
+            }
+        }
+        val sendIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "video/mp4"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, list)
+            clipData = clip
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            setPackage(SNAPCHAT_PACKAGE)
+        }
+        try {
+            appContext.startActivity(sendIntent)
+        } catch (e: ActivityNotFoundException) {
+            val generic = Intent(sendIntent).apply { setPackage(null) }
+            val chooser = Intent.createChooser(generic, "SnapHD").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(chooser)
+        }
+    }
+
     private companion object {
         const val SNAPCHAT_PACKAGE = "com.snapchat.android"
+    }
+}
+
+private object Mp4Splitter {
+
+    private const val MAX_SEGMENT_US = 59_000_000L
+    private const val END_MARGIN_US = 250_000L
+
+    fun splitIfNeeded(context: Context, inputUri: Uri, maxDurationUs: Long = MAX_SEGMENT_US): List<Uri> {
+        val probe = MediaExtractor()
+        val videoTrackIndex: Int
+        val audioTrackIndex: Int
+        val videoFormat: MediaFormat
+        val audioFormat: MediaFormat?
+        val durationUs: Long
+        val keyframePtsUs = ArrayList<Long>()
+
+        try {
+            probe.setDataSource(context, inputUri, null)
+            var vIdx = -1
+            var aIdx = -1
+            var vFmt: MediaFormat? = null
+            var aFmt: MediaFormat? = null
+
+            for (i in 0 until probe.trackCount) {
+                val fmt = probe.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (vIdx < 0 && mime.startsWith("video/")) {
+                    vIdx = i
+                    vFmt = fmt
+                } else if (aIdx < 0 && mime.startsWith("audio/")) {
+                    aIdx = i
+                    aFmt = fmt
+                }
+            }
+            if (vIdx < 0 || vFmt == null) return listOf(inputUri)
+            durationUs = if (vFmt.containsKey(MediaFormat.KEY_DURATION)) {
+                vFmt.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                0L
+            }
+            if (durationUs <= maxDurationUs) return listOf(inputUri)
+
+            videoTrackIndex = vIdx
+            audioTrackIndex = aIdx
+            videoFormat = vFmt
+            audioFormat = aFmt
+
+            probe.selectTrack(videoTrackIndex)
+            probe.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            while (true) {
+                val pts = probe.sampleTime
+                if (pts < 0L) break
+                if ((probe.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    keyframePtsUs.add(pts)
+                }
+                if (!probe.advance()) break
+            }
+        } finally {
+            try { probe.release() } catch (_: Exception) {}
+        }
+
+        if (keyframePtsUs.size <= 1) return listOf(inputUri)
+
+        data class Part(val startUs: Long, val endUs: Long)
+        val parts = ArrayList<Part>()
+        var partStart = keyframePtsUs.first()
+        while (partStart < durationUs) {
+            val limitUs = partStart + maxDurationUs
+            val nextKf = keyframePtsUs.firstOrNull { it > partStart }
+            if (nextKf == null) {
+                parts.add(Part(partStart, Long.MAX_VALUE))
+                break
+            }
+            val endKf = if (nextKf > limitUs) {
+                nextKf
+            } else {
+                keyframePtsUs.lastOrNull { it > partStart && it <= limitUs } ?: nextKf
+            }
+            if (endKf >= durationUs - 500_000L) {
+                parts.add(Part(partStart, Long.MAX_VALUE))
+                break
+            }
+            parts.add(Part(partStart, endKf))
+            partStart = endKf
+        }
+
+        if (parts.size <= 1) return listOf(inputUri)
+
+        val createdUris = ArrayList<Uri>()
+        val stamp = System.currentTimeMillis()
+        try {
+            for ((idx, part) in parts.withIndex()) {
+                val name = "SnapHD_${stamp}_part${idx + 1}.mp4"
+                val partUri = writePart(
+                    context, inputUri, videoTrackIndex, audioTrackIndex,
+                    videoFormat, audioFormat, part.startUs, part.endUs, name
+                )
+                createdUris.add(partUri)
+            }
+            try {
+                context.contentResolver.delete(inputUri, null, null)
+            } catch (_: Exception) {
+            }
+            return createdUris
+        } catch (e: Exception) {
+            for (uri in createdUris) {
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            }
+            throw e
+        }
+    }
+
+    private fun writePart(
+        context: Context,
+        inputUri: Uri,
+        videoTrackIndex: Int,
+        audioTrackIndex: Int,
+        videoFormat: MediaFormat,
+        audioFormat: MediaFormat?,
+        startUs: Long,
+        endUs: Long,
+        displayName: String
+    ): Uri {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SnapHD")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val uri = resolver.insert(collection, values) ?: throw IOException("MediaStore insert failed")
+
+        val extractor = MediaExtractor()
+        var pfd: ParcelFileDescriptor? = null
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(context, inputUri, null)
+            extractor.selectTrack(videoTrackIndex)
+            if (audioTrackIndex >= 0) extractor.selectTrack(audioTrackIndex)
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            pfd = resolver.openFileDescriptor(uri, "rw") ?: throw IOException("openFileDescriptor failed")
+            muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer.setOrientationHint(0)
+            val videoOut = muxer.addTrack(videoFormat)
+            val audioOut = if (audioFormat != null && audioTrackIndex >= 0) muxer.addTrack(audioFormat) else -1
+            muxer.start()
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            val maxInput = if (videoFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                maxOf(videoFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE), 2 * 1024 * 1024)
+            } else {
+                4 * 1024 * 1024
+            }
+            val buffer = ByteBuffer.allocateDirect(maxInput)
+
+            while (true) {
+                val sampleTime = extractor.sampleTime
+                if (sampleTime < 0L) break
+                if (endUs != Long.MAX_VALUE && sampleTime >= endUs + END_MARGIN_US) break
+
+                val trackIndex = extractor.sampleTrackIndex
+                if (sampleTime < startUs || (endUs != Long.MAX_VALUE && sampleTime >= endUs)) {
+                    if (!extractor.advance()) break
+                    continue
+                }
+
+                buffer.clear()
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+
+                val flags = extractor.sampleFlags
+                val shiftedPts = sampleTime - startUs
+                val isKey = (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                bufferInfo.set(0, size, shiftedPts, if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+
+                val outTrack = if (trackIndex == videoTrackIndex) videoOut else audioOut
+                if (outTrack >= 0) {
+                    muxer.writeSampleData(outTrack, buffer, bufferInfo)
+                }
+                if (!extractor.advance()) break
+            }
+
+            muxer.stop()
+            muxer.release()
+            muxer = null
+            pfd.close()
+            pfd = null
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            }
+            return uri
+        } catch (e: Exception) {
+            try { muxer?.stop() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+            try { pfd?.close() } catch (_: Exception) {}
+            try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+            throw e
+        } finally {
+            try { extractor.release() } catch (_: Exception) {}
+        }
     }
 }
 
@@ -171,7 +472,6 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-// Proven SnapHD punch + sharpness (from Media3 SharpenEffect)
 const float V_SHARPEN    = 0.40;
 const float N_SHARPEN    = 0.24;
 const float V_VIBRANCE   = 0.24;
@@ -272,33 +572,47 @@ void main() {
     vec3 right  = fetchSdr(uv + vec2( uOutTexelSize.x, 0.0));
     vec3 blur   = (top + bottom + left + right) * 0.25;
 
+    // Night Clean: auto denoise & ease sharpening only on flat dark shadows
+    float localDiff = max(max(abs(center.r - blur.r), abs(center.g - blur.g)), abs(center.b - blur.b));
+    float blurLuma = lumaOf(blur);
+    float darkMask = 1.0 - smoothstep(0.06, 0.22, blurLuma);
+    float flatShadow = darkMask * (1.0 - smoothstep(0.02, 0.08, localDiff));
+    vec3 cleanCenter = mix(center, blur, 0.35 * flatShadow);
+
     float sk = skinMask(blur);
     float sharpAmt = vivid ? V_SHARPEN : N_SHARPEN;
-    sharpAmt *= (1.0 - 0.30 * sk);
+    sharpAmt *= (1.0 - 0.30 * sk) * (1.0 - 0.50 * darkMask);
 
-    vec3 diff = center - blur;
-    vec3 sharpened = clamp(center + diff * sharpAmt, 0.0, 1.0);
+    vec3 sharpened = clamp(cleanCenter + (cleanCenter - blur) * sharpAmt, 0.0, 1.0);
 
-    if (!vivid) {
-        gl_FragColor = vec4(sharpened, 1.0);
-        return;
+    vec3 outColor = sharpened;
+    if (vivid) {
+        float luma = lumaOf(sharpened);
+        float maxChannel = max(sharpened.r, max(sharpened.g, sharpened.b));
+        float minChannel = min(sharpened.r, min(sharpened.g, sharpened.b));
+        float sat = maxChannel - minChannel;
+
+        float vibBoost = 1.0 + V_VIBRANCE * (1.0 - sat);
+        float totalSat = mix(vibBoost * V_SATURATION, 1.0 + (vibBoost * V_SATURATION - 1.0) * 0.55, sk);
+        vec3 colored = mix(vec3(luma), sharpened, totalSat);
+
+        // Chroma-Safe guard: prevents 4:2:0 bleed only on hyper-saturated reds/blues
+        float redExcess = colored.r - max(colored.g, colored.b);
+        float blueExcess = colored.b - max(colored.r, colored.g);
+        float extremeChroma = smoothstep(0.35, 0.72, max(redExcess, blueExcess));
+        colored = mix(colored, vec3(lumaOf(colored)), 0.18 * extremeChroma);
+
+        float shadowGuard = smoothstep(0.02, 0.14, luma);
+        float cFactor = mix(1.0, V_CONTRAST, shadowGuard);
+        outColor = clamp((colored - 0.5) * cFactor + 0.5, 0.0, 1.0);
     }
 
-    float luma = lumaOf(sharpened);
-    float maxChannel = max(sharpened.r, max(sharpened.g, sharpened.b));
-    float minChannel = min(sharpened.r, min(sharpened.g, sharpened.b));
-    float sat = maxChannel - minChannel;
+    // Static Sky Banding Guard: deterministic spatial micro-dither only in smooth bright skies
+    float flatSky = smoothstep(0.45, 0.75, lumaOf(outColor)) * (1.0 - smoothstep(0.005, 0.025, localDiff));
+    float staticPattern = fract(dot(floor(gl_FragCoord.xy), vec2(0.5, 0.25))) - 0.375;
+    outColor += staticPattern * (0.5 / 255.0) * flatSky;
 
-    float vibBoost = 1.0 + V_VIBRANCE * (1.0 - sat);
-    float totalSat = mix(vibBoost * V_SATURATION, 1.0 + (vibBoost * V_SATURATION - 1.0) * 0.55, sk);
-    vec3 colored = mix(vec3(luma), sharpened, totalSat);
-
-    // Clean linear contrast punch with gentle shadow guard
-    float shadowGuard = smoothstep(0.02, 0.14, luma);
-    float cFactor = mix(1.0, V_CONTRAST, shadowGuard);
-    colored = clamp((colored - 0.5) * cFactor + 0.5, 0.0, 1.0);
-
-    gl_FragColor = vec4(colored, 1.0);
+    gl_FragColor = vec4(clamp(outColor, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
 
@@ -816,8 +1130,8 @@ private class TranscodeSession(
     private var codedHeight = 1920
     private var outWidth = 1080
     private var outHeight = 1920
-    private var outFps = 30
-    private var bitRate = 8_500_000
+    private var outFps = 60
+    private var bitRate = 12_500_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -956,12 +1270,28 @@ private class TranscodeSession(
         val track = audioTrackInSource
         if (track < 0) return
         val format = videoExtractor!!.getTrackFormat(track)
+        val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
         val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
             format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         } else {
             2
         }
-        audioSource = if (channels > 2) {
+        val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        } else {
+            48_000
+        }
+        val aacProfile = if (format.containsKey(MediaFormat.KEY_AAC_PROFILE)) {
+            format.getInteger(MediaFormat.KEY_AAC_PROFILE)
+        } else {
+            MediaCodecInfo.CodecProfileLevel.AACObjectLC
+        }
+        val needsTranscode = !mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true) ||
+            channels != 2 ||
+            sampleRate != 48_000 ||
+            aacProfile != MediaCodecInfo.CodecProfileLevel.AACObjectLC
+
+        audioSource = if (needsTranscode) {
             StereoAacTranscoder(context, sourceUri, track).transcode()
         } else {
             PassthroughAudioSource(context, sourceUri, track)
@@ -1491,7 +1821,8 @@ private class TranscodeSession(
         }
 
         val relativeNs = (frameUs - gridOriginUs).coerceAtLeast(0L) * 1_000L
-        val targetSlot = Math.round(relativeNs.toDouble() * outFps / NS_PER_SECOND).toLong()
+        val slotDurationNs = NS_PER_SECOND / outFps
+        val targetSlot = (relativeNs + slotDurationNs / 2L - slotDurationNs / 100L) / slotDurationNs
         while (emittedFrames <= targetSlot) {
             val gridNs = emittedFrames * NS_PER_SECOND / outFps
             emitFrame(gridNs)
