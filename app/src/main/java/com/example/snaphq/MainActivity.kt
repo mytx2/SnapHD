@@ -25,6 +25,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import com.example.snaphq.video.ColorPreset
 import com.example.snaphq.video.OptimizeOptions
+import com.example.snaphq.video.ShareMode
 import com.example.snaphq.video.VideoOptimizer
 
 private val COLOR_BG = Color.parseColor("#0E1117")
@@ -42,17 +43,20 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var platformGroup: RadioGroup
     private lateinit var presetGroup: RadioGroup
+    private lateinit var shareGroup: RadioGroup
     private lateinit var pickButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
 
     private var fps30RadioId = View.NO_ID
     private var fps60RadioId = View.NO_ID
+    private var memoriesShareId = View.NO_ID
+    private var directShareId = View.NO_ID
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
 
-    private val videoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) startOptimization(uri)
+    private val videoPicker = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) startBatchOptimization(uris)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,44 +73,69 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val uri = extractVideoUri(intent) ?: return
-        if (uri.scheme == "content") {
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (e: SecurityException) {
-            } catch (e: IllegalArgumentException) {
+        val uris = extractVideoUris(intent)
+        if (uris.isEmpty()) return
+        for (uri in uris) {
+            if (uri.scheme == "content") {
+                try {
+                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: SecurityException) {
+                } catch (_: IllegalArgumentException) {
+                }
             }
         }
-        startOptimization(uri)
+        startBatchOptimization(uris)
     }
 
     @Suppress("DEPRECATION")
-    private fun extractVideoUri(intent: Intent?): Uri? {
-        if (intent == null) return null
-        return when (intent.action) {
+    private fun extractVideoUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        val result = LinkedHashSet<Uri>()
+        when (intent.action) {
             Intent.ACTION_SEND -> {
                 val stream: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
                 }
-                stream ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+                if (stream != null) result.add(stream)
             }
-            Intent.ACTION_VIEW -> intent.data
-            else -> null
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (list != null) result.addAll(list)
+            }
+            Intent.ACTION_VIEW -> {
+                intent.data?.let { result.add(it) }
+            }
         }
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { result.add(it) }
+            }
+        }
+        return result.toList()
     }
 
     private fun currentOptions(): OptimizeOptions {
         val fps = if (platformGroup.checkedRadioButtonId == fps60RadioId) 60 else 30
         val preset = presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
+        val shareMode = if (shareGroup.checkedRadioButtonId == directShareId) {
+            ShareMode.DIRECT_CHAT_SEND
+        } else {
+            ShareMode.MEMORIES_OPEN_SNAP
+        }
         return OptimizeOptions(
             targetFps = fps,
-            colorPreset = preset
+            colorPreset = preset,
+            shareMode = shareMode
         )
     }
 
-    private fun startOptimization(uri: Uri) {
+    private fun startBatchOptimization(uris: List<Uri>) {
         if (isProcessing) {
             Toast.makeText(this, "جارٍ معالجة فيديو آخر…", Toast.LENGTH_SHORT).show()
             return
@@ -115,27 +144,52 @@ class MainActivity : ComponentActivity() {
         setBusy(true)
         progressBar.progress = 0
         statusText.setTextColor(COLOR_TEXT_DIM)
-        statusText.text = "جارٍ التحسين… 0%"
+        statusText.text = if (uris.size > 1) {
+            "جارٍ التحسين: فيديو 1 من ${uris.size} — 0%"
+        } else {
+            "جارٍ التحسين… 0%"
+        }
 
-        optimizer.optimizeAndShareToSnapchat(
-            sourceUri = uri,
+        optimizer.optimizeBatch(
+            sourceUris = uris,
             options = options,
-            onProgress = { percent ->
+            onProgress = { index, total, percent ->
+                if (isFinishing || isDestroyed) return@optimizeBatch
                 progressBar.progress = percent
                 statusText.setTextColor(COLOR_TEXT_DIM)
-                statusText.text = if (percent >= 100) "اكتمل التحسين 100%" else "جارٍ التحسين… $percent%"
+                statusText.text = if (total > 1) {
+                    "جارٍ التحسين: فيديو $index من $total — $percent%"
+                } else if (percent >= 100) {
+                    "اكتمل التحسين 100%"
+                } else {
+                    "جارٍ التحسين… $percent%"
+                }
             },
-            onError = { error ->
-                setBusy(false)
-                statusText.setTextColor(COLOR_ERROR)
-                statusText.text = "حدث خطأ: ${error.message ?: error.javaClass.simpleName}"
-                Toast.makeText(this, "فشلت المعالجة", Toast.LENGTH_LONG).show()
+            onItemError = { _, error ->
+                android.util.Log.e("SnapHD", "Optimization failed", error)
             },
-            onSuccess = {
+            onComplete = { outputs, failedCount ->
+                if (isFinishing || isDestroyed) return@optimizeBatch
                 setBusy(false)
-                progressBar.progress = 100
-                statusText.setTextColor(COLOR_OK)
-                statusText.text = "تم الحفظ في Movies/SnapHD ✓ — جارٍ فتح سناب شات"
+                if (outputs.isEmpty()) {
+                    statusText.setTextColor(COLOR_ERROR)
+                    statusText.text = "فشلت المعالجة"
+                    Toast.makeText(this, "فشلت المعالجة", Toast.LENGTH_LONG).show()
+                } else {
+                    progressBar.progress = 100
+                    statusText.setTextColor(COLOR_OK)
+                    val base = if (outputs.size == 1) {
+                        "تم الحفظ في Movies/SnapHD ✓"
+                    } else {
+                        "تم حفظ ${outputs.size} مقاطع في Movies/SnapHD ✓"
+                    }
+                    val suffix = if (failedCount > 0) " (فشل $failedCount)" else ""
+                    statusText.text = if (options.shareMode == ShareMode.MEMORIES_OPEN_SNAP) {
+                        "$base$suffix — ارفع من Memories"
+                    } else {
+                        "$base$suffix — جارٍ الإرسال"
+                    }
+                }
             }
         )
     }
@@ -156,6 +210,7 @@ class MainActivity : ComponentActivity() {
         pickButton.alpha = if (idle) 1f else 0.5f
         setGroupEnabled(platformGroup, idle)
         setGroupEnabled(presetGroup, idle)
+        setGroupEnabled(shareGroup, idle)
     }
 
     private fun setGroupEnabled(group: RadioGroup, enabled: Boolean) {
@@ -231,8 +286,18 @@ class MainActivity : ComponentActivity() {
         presetGroup.check(defaultPresetId)
         content.addView(card("نمط الألوان", presetGroup), matchWrap(0, 0, 0, dp(12)))
 
+        shareGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
+        val memoriesRadio = styledRadio("حفظ للذكريات + فتح سناب (أعلى جودة)")
+        val directRadio = styledRadio("مشاركة مباشرة للشات (قد يضغطه سناب)")
+        memoriesShareId = memoriesRadio.id
+        directShareId = directRadio.id
+        shareGroup.addView(memoriesRadio, radioParams())
+        shareGroup.addView(directRadio, radioParams())
+        shareGroup.check(memoriesShareId)
+        content.addView(card("مسار الإرسال", shareGroup), matchWrap(0, 0, 0, dp(12)))
+
         pickButton = Button(this).apply {
-            text = "اختيار فيديو من المعرض"
+            text = "اختيار فيديو أو أكثر من المعرض"
             isAllCaps = false
             setTextColor(Color.BLACK)
             textSize = 16f
@@ -254,7 +319,7 @@ class MainActivity : ComponentActivity() {
             progressBackgroundTintList = ColorStateList.valueOf(COLOR_TRACK)
         }
         statusText = TextView(this).apply {
-            text = "اختر فيديو أو شاركه من المعرض إلى SnapHD"
+            text = "اختر فيديو أو أكثر أو شاركه من المعرض إلى SnapHD"
             setTextColor(COLOR_TEXT_DIM)
             textSize = 14f
             gravity = Gravity.CENTER
@@ -277,7 +342,7 @@ class MainActivity : ComponentActivity() {
         content.addView(actionCard, matchWrap(0, 0, 0, dp(12)))
 
         content.addView(TextView(this).apply {
-            text = "يُحفظ الفيديو الناتج في Movies/SnapHD (ارفع من Memories لأعلى جودة)"
+            text = "المقاطع الأطول من 59 ثانية تنقسم تلقائياً • Movies/SnapHD"
             setTextColor(COLOR_TEXT_DIM)
             textSize = 12f
             gravity = Gravity.CENTER
