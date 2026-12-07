@@ -307,7 +307,7 @@ private object Mp4Splitter {
                 val name = "SnapHD_${stamp}_part${idx + 1}.mp4"
                 val partUri = writePart(
                     context, inputUri, videoTrackIndex, audioTrackIndex,
-                    videoFormat, audioFormat, part.startUs, part.endUs, name
+                    videoFormat, audioFormat, part.startUs, part.endUs, name, stamp + idx
                 )
                 createdUris.add(partUri)
             }
@@ -333,12 +333,14 @@ private object Mp4Splitter {
         audioFormat: MediaFormat?,
         startUs: Long,
         endUs: Long,
-        displayName: String
+        displayName: String,
+        dateTakenMs: Long
     ): Uri {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DATE_TAKEN, dateTakenMs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SnapHD")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -461,8 +463,13 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-const float SH_AMOUNT_V  = 0.55;
-const float SH_AMOUNT_N  = 0.32;
+const float L_W_IN       =  0.5508;
+const float L_W_OUT      = -0.0508;
+const float L_O_IN       =  0.7115;
+const float L_O_OUT      =  2.6745;
+
+const float SH_AMOUNT_V  = 0.48;
+const float SH_AMOUNT_N  = 0.26;
 const float SH_RADIUS    = 1.20;
 const float SH_LIMIT     = 0.06;
 const float SH_NEG_K     = 0.75;
@@ -539,21 +546,39 @@ vec3 hdrToSdr(vec3 encoded, int hdrType) {
     return clamp(rec709Oetf(mapped), 0.0, 1.0);
 }
 
+vec3 fetchRaw(vec2 uv) {
+    return texture2D(sTexture, uv).rgb;
+}
+
 vec3 fetchSdr(vec2 uv) {
-    vec3 raw = texture2D(sTexture, uv).rgb;
+    vec3 raw = fetchRaw(uv);
     return (uHdrType > 0) ? hdrToSdr(raw, uHdrType) : raw;
 }
 
+vec3 lanczosRow(vec2 uv, float dy, float kx) {
+    vec3 s  = fetchRaw(uv + vec2(-L_O_OUT * kx, dy)) * L_W_OUT;
+    s      += fetchRaw(uv + vec2(-L_O_IN  * kx, dy)) * L_W_IN;
+    s      += fetchRaw(uv + vec2( L_O_IN  * kx, dy)) * L_W_IN;
+    s      += fetchRaw(uv + vec2( L_O_OUT * kx, dy)) * L_W_OUT;
+    return s;
+}
+
 vec3 fetchCenter(vec2 uv) {
-    if (uTexelSize.x >= uOutTexelSize.x * 0.8) {
+    float ratio = min(uOutTexelSize.x, uOutTexelSize.y) / max(min(uTexelSize.x, uTexelSize.y), 1e-6);
+    if (ratio < 1.25) {
         return fetchSdr(uv);
     }
-    vec2 h = uTexelSize * 0.5;
-    vec3 s = fetchSdr(uv + vec2(-h.x, -h.y));
-    s += fetchSdr(uv + vec2( h.x, -h.y));
-    s += fetchSdr(uv + vec2(-h.x,  h.y));
-    s += fetchSdr(uv + vec2( h.x,  h.y));
-    return s * 0.25;
+    float k  = clamp(ratio, 1.0, 3.0) * 0.5;
+    float kx = uTexelSize.x * k;
+    float ky = uTexelSize.y * k;
+
+    vec3 c  = lanczosRow(uv, -L_O_OUT * ky, kx) * L_W_OUT;
+    c      += lanczosRow(uv, -L_O_IN  * ky, kx) * L_W_IN;
+    c      += lanczosRow(uv,  L_O_IN  * ky, kx) * L_W_IN;
+    c      += lanczosRow(uv,  L_O_OUT * ky, kx) * L_W_OUT;
+
+    c = clamp(c, 0.0, 1.0);
+    return (uHdrType > 0) ? hdrToSdr(c, uHdrType) : c;
 }
 
 void main() {
@@ -1319,10 +1344,12 @@ private class TranscodeSession(
     }
 
     private fun createOutput() {
+        val now = System.currentTimeMillis()
         val resolver = context.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "SnapHD_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.DISPLAY_NAME, "SnapHD_$now.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DATE_TAKEN, now)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SnapHD")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
