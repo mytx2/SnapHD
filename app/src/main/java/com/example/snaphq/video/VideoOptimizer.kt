@@ -52,8 +52,11 @@ enum class ShareMode {
     DIRECT_CHAT_SEND
 }
 
+/** 0 = تلقائي (يحلل الـ PTS ويختار 30 أو 60) */
+const val FPS_AUTO = 0
+
 data class OptimizeOptions(
-    val targetFps: Int = 60,
+    val targetFps: Int = FPS_AUTO,   // 0 = تلقائي | 30 | 60
     val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
     val shareMode: ShareMode = ShareMode.SAVE_ONLY
 )
@@ -439,6 +442,7 @@ void main() {
 }
 """.trimIndent()
 
+// NOTE: keep this shader ASCII-only (including comments) to avoid driver compile issues.
 private val COLOR_FRAGMENT_SHADER = """
 #extension GL_OES_EGL_image_external : require
 precision highp float;
@@ -447,8 +451,10 @@ varying vec2 vTextureCoord;
 uniform samplerExternalOES sTexture;
 uniform int uColorMode;      // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;        // 0 = SDR (or HW tone-mapped), 1 = HDR10 (PQ), 2 = HLG
-uniform vec2 uTexelSize;     // (1/codedW, 1/codedH)
-uniform vec2 uOutTexelSize;  // (1/outW, 1/outH)
+uniform vec2 uTexelSize;     // (1/codedW, 1/codedH) in texture space
+uniform vec2 uOutTexelSize;  // output pixel size in texture space (uniform scale, rotation-safe)
+uniform vec2 uUvMin;         // valid UV bounds (from texMatrix) - avoids reading padding
+uniform vec2 uUvMax;
 
 const vec3 LUMA709  = vec3(0.2126, 0.7152, 0.0722);
 const vec3 LUMA2020 = vec3(0.2627, 0.6780, 0.0593);
@@ -463,25 +469,45 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-const float L_W_IN       =  0.5508;
-const float L_W_OUT      = -0.0508;
-const float L_O_IN       =  0.7115;
-const float L_O_OUT      =  2.6745;
+// Extended Catmull-Rom (x2) merged into bilinear taps
+const float L_W_IN       =  0.546875;
+const float L_W_OUT      = -0.046875;
+const float L_O_IN       =  0.707143;
+const float L_O_OUT      =  2.75;
 
-const float SH_AMOUNT_V  = 0.48;
+const float SH_AMOUNT_V  = 0.56;
 const float SH_AMOUNT_N  = 0.26;
 const float SH_RADIUS    = 1.20;
 const float SH_LIMIT     = 0.06;
 const float SH_NEG_K     = 0.75;
 const float SH_MARGIN    = 0.015;
-const float MICRO_GAIN   = 0.12;
+const float MICRO_GAIN   = 0.15;
 
 const float V_VIBRANCE   = 0.24;
 const float V_SATURATION = 1.12;
 const float V_CONTRAST   = 1.06;
+const float LIFT_AMT     = 0.040;  // 0.025 light | 0.040 default | 0.060 strong
 
 float lumaOf(vec3 c) {
     return dot(c, LUMA709);
+}
+
+// Shadow/midtone lift on luma, RGB ratios preserved. Black stays 0, highlights untouched.
+vec3 snapLift(vec3 c, float amt) {
+    float y    = lumaOf(c);
+    float up   = smoothstep(0.02, 0.38, y);
+    float dn   = 1.0 - smoothstep(0.50, 0.90, y);
+    float lift = amt * up * dn;
+    float gain = (y + lift) / max(y, 0.002);
+    float maxC = max(max(c.r, max(c.g, c.b)), 0.002);
+    gain = max(1.0, min(gain, 1.0 / maxC));
+    return c * gain;
+}
+
+// Cubic S-curve: fixes 0, 0.5, 1. Slope at 0.5 equals contrast.
+vec3 snapContrast(vec3 c, float contrast) {
+    c = clamp(c, 0.0, 1.0);
+    return c + (contrast - 1.0) * 4.0 * c * (1.0 - c) * (c - 0.5);
 }
 
 float skinMask(vec3 c) {
@@ -546,8 +572,9 @@ vec3 hdrToSdr(vec3 encoded, int hdrType) {
     return clamp(rec709Oetf(mapped), 0.0, 1.0);
 }
 
+// Every read goes through here: clamped to the valid crop region (never reads padding)
 vec3 fetchRaw(vec2 uv) {
-    return texture2D(sTexture, uv).rgb;
+    return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
 }
 
 vec3 fetchSdr(vec2 uv) {
@@ -634,14 +661,16 @@ void main() {
 
     vec3 outColor = sharpened;
     if (vivid) {
-        float luma = lumaOf(sharpened);
-        float maxChannel = max(sharpened.r, max(sharpened.g, sharpened.b));
-        float minChannel = min(sharpened.r, min(sharpened.g, sharpened.b));
+        vec3 base = snapLift(sharpened, LIFT_AMT);
+
+        float luma = lumaOf(base);
+        float maxChannel = max(base.r, max(base.g, base.b));
+        float minChannel = min(base.r, min(base.g, base.b));
         float sat = maxChannel - minChannel;
 
         float vibBoost = 1.0 + V_VIBRANCE * (1.0 - sat);
         float totalSat = mix(vibBoost * V_SATURATION, 1.0 + (vibBoost * V_SATURATION - 1.0) * 0.55, sk);
-        vec3 colored = mix(vec3(luma), sharpened, totalSat);
+        vec3 colored = mix(vec3(luma), base, totalSat);
 
         float redExcess = colored.r - max(colored.g, colored.b);
         float blueExcess = colored.b - max(colored.r, colored.g);
@@ -649,8 +678,8 @@ void main() {
         colored = mix(colored, vec3(lumaOf(colored)), 0.18 * extremeChroma);
 
         float shadowGuard = smoothstep(0.02, 0.14, luma);
-        float cFactor = mix(1.0, V_CONTRAST, shadowGuard);
-        outColor = clamp((colored - 0.5) * cFactor + 0.5, 0.0, 1.0);
+        vec3 contrasted = snapContrast(colored, V_CONTRAST);
+        outColor = clamp(mix(colored, contrasted, shadowGuard), 0.0, 1.0);
     }
 
     float flatSky = smoothstep(0.45, 0.75, lumaOf(outColor)) * (1.0 - smoothstep(0.005, 0.025, localDiff));
@@ -1184,6 +1213,15 @@ private class TranscodeSession(
     private val mvpMatrix = FloatArray(16)
     private val texMatrix = FloatArray(16)
 
+    // valid UV bounds derived from texMatrix (prevents sampling padding rows/cols)
+    private var uvMinX = 0f
+    private var uvMinY = 0f
+    private var uvMaxX = 1f
+    private var uvMaxY = 1f
+    private val uvTmpIn = FloatArray(4)
+    private val uvTmpA = FloatArray(4)
+    private val uvTmpB = FloatArray(4)
+
     private var outputUri: Uri? = null
     private var outputPfd: ParcelFileDescriptor? = null
     private var muxer: MediaMuxer? = null
@@ -1214,6 +1252,8 @@ private class TranscodeSession(
     private var uHdrTypeLoc = 0
     private var uTexelSizeLoc = 0
     private var uOutTexelSizeLoc = 0
+    private var uUvMinLoc = 0
+    private var uUvMaxLoc = 0
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     private val quadTexCoords = GlUtil.createFloatBuffer(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
 
@@ -1240,6 +1280,41 @@ private class TranscodeSession(
 
     private fun roundTo8(value: Int): Int {
         return (((value + 4) / 8) * 8).coerceAtLeast(16)
+    }
+
+    /**
+     * Auto FPS: reads every PTS (sorted), weighted by time.
+     * If >= 50% of the duration has frame gaps < 22ms (>= ~45fps) -> 60, else 30.
+     */
+    private fun detectSourceFps(trackIndex: Int): Int {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(context, sourceUri, null)
+            ex.selectTrack(trackIndex)
+            val pts = ArrayList<Long>(8192)
+            while (true) {
+                val t = ex.sampleTime
+                if (t < 0L) break
+                pts.add(t)
+                if (!ex.advance()) break
+            }
+            if (pts.size < 4) return 60
+            pts.sort()
+            var total = 0L
+            var fast = 0L
+            for (i in 1 until pts.size) {
+                val dt = pts[i] - pts[i - 1]
+                if (dt <= 0L) continue
+                total += dt
+                if (dt < 22_000L) fast += dt
+            }
+            if (total <= 0L) return 60
+            return if (fast * 2L >= total) 60 else 30
+        } catch (e: Exception) {
+            return 60
+        } finally {
+            try { ex.release() } catch (_: Exception) {}
+        }
     }
 
     private fun openSource() {
@@ -1306,8 +1381,11 @@ private class TranscodeSession(
         videoStartUs = extractor.sampleTime.coerceAtLeast(0L)
         durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
 
-        val safeTargetFps = if (options.targetFps >= 60) 60 else 30
-        outFps = safeTargetFps
+        outFps = when {
+            options.targetFps <= FPS_AUTO -> detectSourceFps(videoTrack)
+            options.targetFps >= 60 -> 60
+            else -> 30
+        }
         bitRate = if (outFps == 60) 12_500_000 else 8_500_000
     }
 
@@ -1409,7 +1487,10 @@ private class TranscodeSession(
 
         val uri = outputUri!!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+            val done = ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
+                put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
+            }
             context.contentResolver.update(uri, done, null, null)
         }
         return uri
@@ -1589,6 +1670,8 @@ private class TranscodeSession(
         uHdrTypeLoc = GLES20.glGetUniformLocation(colorProgram, "uHdrType")
         uTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uTexelSize")
         uOutTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uOutTexelSize")
+        uUvMinLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMin")
+        uUvMaxLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMax")
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -1614,6 +1697,18 @@ private class TranscodeSession(
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
+    /** Derives the valid UV rectangle (crop region) from the SurfaceTexture transform matrix. */
+    private fun updateUvBounds() {
+        uvTmpIn[0] = 0f; uvTmpIn[1] = 0f; uvTmpIn[2] = 0f; uvTmpIn[3] = 1f
+        Matrix.multiplyMV(uvTmpA, 0, texMatrix, 0, uvTmpIn, 0)
+        uvTmpIn[0] = 1f; uvTmpIn[1] = 1f
+        Matrix.multiplyMV(uvTmpB, 0, texMatrix, 0, uvTmpIn, 0)
+        uvMinX = minOf(uvTmpA[0], uvTmpB[0])
+        uvMaxX = maxOf(uvTmpA[0], uvTmpB[0])
+        uvMinY = minOf(uvTmpA[1], uvTmpB[1])
+        uvMaxY = maxOf(uvTmpA[1], uvTmpB[1])
+    }
+
     private fun drawColorPass() {
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -1625,16 +1720,18 @@ private class TranscodeSession(
         GLES20.glUniform1i(uSamplerLoc, 0)
         GLES20.glUniform1i(uColorModeLoc, options.colorPreset.glMode)
         GLES20.glUniform1i(uHdrTypeLoc, hdrType)
-        GLES20.glUniform2f(
-            uTexelSizeLoc,
-            1f / codedWidth.coerceAtLeast(1).toFloat(),
-            1f / codedHeight.coerceAtLeast(1).toFloat()
-        )
-        GLES20.glUniform2f(
-            uOutTexelSizeLoc,
-            1f / outWidth.coerceAtLeast(1).toFloat(),
-            1f / outHeight.coerceAtLeast(1).toFloat()
-        )
+
+        // Texture-space texel size, and output pixel size in texture space using a uniform scale
+        // (longest source side / longest output side) so rotated clips get equal radius on both axes.
+        val texelX = 1f / codedWidth.coerceAtLeast(1).toFloat()
+        val texelY = 1f / codedHeight.coerceAtLeast(1).toFloat()
+        val outStep = (maxOf(codedWidth, codedHeight).toFloat() /
+            maxOf(outWidth, outHeight).coerceAtLeast(1).toFloat()).coerceAtLeast(1f)
+        GLES20.glUniform2f(uTexelSizeLoc, texelX, texelY)
+        GLES20.glUniform2f(uOutTexelSizeLoc, texelX * outStep, texelY * outStep)
+        GLES20.glUniform2f(uUvMinLoc, uvMinX, uvMinY)
+        GLES20.glUniform2f(uUvMaxLoc, uvMaxX, uvMaxY)
+
         GLES20.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(uTexLoc, 1, false, texMatrix, 0)
 
@@ -1855,6 +1952,7 @@ private class TranscodeSession(
         val st = surfaceTexture!!
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
+        updateUvBounds()
 
         val textureNs = st.timestamp
         val frameUs = if (textureNs > 0L) textureNs / 1_000L else decoderPtsUs
