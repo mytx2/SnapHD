@@ -468,13 +468,19 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-const float SH_AMOUNT_V  = 0.55;
-const float SH_AMOUNT_N  = 0.32;
-const float SH_RADIUS    = 1.20;
-const float SH_LIMIT     = 0.06;
-const float SH_NEG_K     = 0.75;
-const float SH_MARGIN    = 0.015;
-const float MICRO_GAIN   = 0.12;
+// Dual-Band DoG Pre-Emphasis (surviving 720p/3Mbps band ~0.21 c/px)
+const float PE_S1      = 1.08;
+const float PE_S2      = 1.84;
+const float PE_KB_V    = 0.60;
+const float PE_KF_V    = 0.25;
+const float PE_KB_N    = 0.33;
+const float PE_KF_N    = 0.14;
+const float PE_LIMIT   = 0.07;
+const float PE_NEG     = 0.75;
+const float PE_MARGIN  = 0.025;
+const float PE_WC      = 0.2039;
+const float PE_WA      = 0.1238;
+const float PE_WD      = 0.0752;
 
 const float V_VIBRANCE   = 0.24;
 const float V_SATURATION = 1.12;
@@ -551,6 +557,10 @@ vec3 fetchSdr(vec2 uv) {
     return (uHdrType > 0) ? hdrToSdr(raw, uHdrType) : raw;
 }
 
+float lumaLite(vec2 uv) {
+    return lumaOf(fetchSdr(uv));
+}
+
 vec3 fetchCenter(vec2 uv) {
     if (min(uTexelSize.x, uTexelSize.y) >= min(uOutTexelSize.x, uOutTexelSize.y) * 0.8) {
         return fetchSdr(uv);
@@ -568,12 +578,14 @@ void main() {
     bool vivid = (uColorMode == 1);
 
     vec3 center = fetchCenter(uv);
-    vec2 o = uOutTexelSize * SH_RADIUS;
-    vec3 cL = fetchSdr(uv - vec2(o.x, 0.0));
-    vec3 cR = fetchSdr(uv + vec2(o.x, 0.0));
-    vec3 cD = fetchSdr(uv - vec2(0.0, o.y));
-    vec3 cU = fetchSdr(uv + vec2(0.0, o.y));
-    vec3 blur = (cL + cR + cD + cU) * 0.25;
+    vec2 t1 = uOutTexelSize * PE_S1;
+    vec2 t2 = uOutTexelSize * PE_S2;
+
+    vec3 cL1 = fetchSdr(uv + vec2(-t1.x,  0.0));
+    vec3 cR1 = fetchSdr(uv + vec2( t1.x,  0.0));
+    vec3 cU1 = fetchSdr(uv + vec2( 0.0,   t1.y));
+    vec3 cD1 = fetchSdr(uv + vec2( 0.0,  -t1.y));
+    vec3 blur = (cL1 + cR1 + cU1 + cD1) * 0.25;
 
     float localDiff = max(max(abs(center.r - blur.r), abs(center.g - blur.g)), abs(center.b - blur.b));
     float blurLuma = lumaOf(blur);
@@ -583,34 +595,49 @@ void main() {
 
     float sk = skinMask(blur);
 
-    float yC = lumaOf(cleanCenter);
-    float yL = lumaOf(cL);
-    float yR = lumaOf(cR);
-    float yD = lumaOf(cD);
-    float yU = lumaOf(cU);
+    float c   = lumaOf(cleanCenter);
+    float l1  = lumaOf(cL1);
+    float r1  = lumaOf(cR1);
+    float u1  = lumaOf(cU1);
+    float d1  = lumaOf(cD1);
+    float ul1 = lumaLite(uv + vec2(-t1.x,  t1.y));
+    float ur1 = lumaLite(uv + vec2( t1.x,  t1.y));
+    float dl1 = lumaLite(uv + vec2(-t1.x, -t1.y));
+    float dr1 = lumaLite(uv + vec2( t1.x, -t1.y));
 
-    float yBlur = yC * 0.36 + (yL + yR + yD + yU) * 0.16;
-    float high = yC - yBlur;
+    float b1 = c * PE_WC + (l1 + r1 + u1 + d1) * PE_WA + (ul1 + ur1 + dl1 + dr1) * PE_WD;
 
-    float mn = min(min(min(yL, yR), min(yD, yU)), yC);
-    float mx = max(max(max(yL, yR), max(yD, yU)), yC);
-    float range = mx - mn;
+    float l2  = lumaLite(uv + vec2(-t2.x,  0.0));
+    float r2  = lumaLite(uv + vec2( t2.x,  0.0));
+    float u2  = lumaLite(uv + vec2( 0.0,   t2.y));
+    float d2  = lumaLite(uv + vec2( 0.0,  -t2.y));
+    float ul2 = lumaLite(uv + vec2(-t2.x,  t2.y));
+    float ur2 = lumaLite(uv + vec2( t2.x,  t2.y));
+    float dl2 = lumaLite(uv + vec2(-t2.x, -t2.y));
+    float dr2 = lumaLite(uv + vec2( t2.x, -t2.y));
 
-    float gate = smoothstep(0.010, 0.040, range);
-    gate *= 1.0 - 0.5 * smoothstep(0.30, 0.70, range);
+    float b2 = c * PE_WC + (l2 + r2 + u2 + d2) * PE_WA + (ul2 + ur2 + dl2 + dr2) * PE_WD;
 
-    float wShadow = smoothstep(0.05, 0.28, yC);
-    float wHigh = 1.0 - 0.5 * smoothstep(0.82, 0.98, yC);
-    float t = 2.0 * yC - 1.0;
-    float micro = vivid ? (1.0 + MICRO_GAIN * (1.0 - t * t)) : 1.0;
+    float kb = vivid ? PE_KB_V : PE_KB_N;
+    float kf = vivid ? PE_KF_V : PE_KF_N;
+    float dRaw = (kb * (b1 - b2) + kf * (c - b1)) * (1.0 - 0.30 * sk);
 
-    float sharpAmt = (vivid ? SH_AMOUNT_V : SH_AMOUNT_N) * (1.0 - 0.30 * sk);
-    float d = high * sharpAmt * micro * gate * wShadow * wHigh;
-    d = d / (1.0 + abs(d) * (1.0 / SH_LIMIT));
-    d = (d < 0.0) ? d * SH_NEG_K : d;
+    float mn = min(min(min(l1, r1), min(u1, d1)), min(min(ul1, ur1), min(dl1, dr1)));
+    float mx = max(max(max(l1, r1), max(u1, d1)), max(max(ul1, ur1), max(dl1, dr1)));
+    mn = min(mn, c);
+    mx = max(mx, c);
+    float rng = mx - mn;
 
-    float yNew = clamp(yC + d, mn - SH_MARGIN, mx + SH_MARGIN);
-    d = yNew - yC;
+    float gate = smoothstep(0.012, 0.045, rng);
+    gate *= 1.0 - 0.6 * smoothstep(0.35, 0.75, rng);
+    float core = smoothstep(0.002, 0.010, abs(dRaw));
+    float wS   = smoothstep(0.05, 0.28, c);
+    float wH   = 1.0 - 0.5 * smoothstep(0.82, 0.98, c);
+
+    float d = dRaw * gate * core * wS * wH;
+    d = d / (1.0 + abs(d) * (1.0 / PE_LIMIT));
+    if (d < 0.0) d *= PE_NEG;
+    d = clamp(c + d, mn - PE_MARGIN, mx + PE_MARGIN) - c;
 
     vec3 sharpened = clamp(cleanCenter + vec3(d), 0.0, 1.0);
 
