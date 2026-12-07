@@ -461,8 +461,14 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-const float V_SHARPEN    = 0.40;
-const float N_SHARPEN    = 0.24;
+const float SH_AMOUNT_V  = 0.55;
+const float SH_AMOUNT_N  = 0.32;
+const float SH_RADIUS    = 1.20;
+const float SH_LIMIT     = 0.06;
+const float SH_NEG_K     = 0.75;
+const float SH_MARGIN    = 0.015;
+const float MICRO_GAIN   = 0.12;
+
 const float V_VIBRANCE   = 0.24;
 const float V_SATURATION = 1.12;
 const float V_CONTRAST   = 1.06;
@@ -555,11 +561,12 @@ void main() {
     bool vivid = (uColorMode == 1);
 
     vec3 center = fetchCenter(uv);
-    vec3 top    = fetchSdr(uv + vec2(0.0, -uOutTexelSize.y));
-    vec3 bottom = fetchSdr(uv + vec2(0.0,  uOutTexelSize.y));
-    vec3 left   = fetchSdr(uv + vec2(-uOutTexelSize.x, 0.0));
-    vec3 right  = fetchSdr(uv + vec2( uOutTexelSize.x, 0.0));
-    vec3 blur   = (top + bottom + left + right) * 0.25;
+    vec2 o = uOutTexelSize * SH_RADIUS;
+    vec3 cL = fetchSdr(uv - vec2(o.x, 0.0));
+    vec3 cR = fetchSdr(uv + vec2(o.x, 0.0));
+    vec3 cD = fetchSdr(uv - vec2(0.0, o.y));
+    vec3 cU = fetchSdr(uv + vec2(0.0, o.y));
+    vec3 blur = (cL + cR + cD + cU) * 0.25;
 
     float localDiff = max(max(abs(center.r - blur.r), abs(center.g - blur.g)), abs(center.b - blur.b));
     float blurLuma = lumaOf(blur);
@@ -568,10 +575,37 @@ void main() {
     vec3 cleanCenter = mix(center, blur, 0.35 * flatShadow);
 
     float sk = skinMask(blur);
-    float sharpAmt = vivid ? V_SHARPEN : N_SHARPEN;
-    sharpAmt *= (1.0 - 0.30 * sk) * (1.0 - 0.50 * darkMask);
 
-    vec3 sharpened = clamp(cleanCenter + (cleanCenter - blur) * sharpAmt, 0.0, 1.0);
+    float yC = lumaOf(cleanCenter);
+    float yL = lumaOf(cL);
+    float yR = lumaOf(cR);
+    float yD = lumaOf(cD);
+    float yU = lumaOf(cU);
+
+    float yBlur = yC * 0.36 + (yL + yR + yD + yU) * 0.16;
+    float high = yC - yBlur;
+
+    float mn = min(min(min(yL, yR), min(yD, yU)), yC);
+    float mx = max(max(max(yL, yR), max(yD, yU)), yC);
+    float range = mx - mn;
+
+    float gate = smoothstep(0.010, 0.040, range);
+    gate *= 1.0 - 0.5 * smoothstep(0.30, 0.70, range);
+
+    float wShadow = smoothstep(0.05, 0.28, yC);
+    float wHigh = 1.0 - 0.5 * smoothstep(0.82, 0.98, yC);
+    float t = 2.0 * yC - 1.0;
+    float micro = vivid ? (1.0 + MICRO_GAIN * (1.0 - t * t)) : 1.0;
+
+    float sharpAmt = (vivid ? SH_AMOUNT_V : SH_AMOUNT_N) * (1.0 - 0.30 * sk);
+    float d = high * sharpAmt * micro * gate * wShadow * wHigh;
+    d = d / (1.0 + abs(d) * (1.0 / SH_LIMIT));
+    d = (d < 0.0) ? d * SH_NEG_K : d;
+
+    float yNew = clamp(yC + d, mn - SH_MARGIN, mx + SH_MARGIN);
+    d = yNew - yC;
+
+    vec3 sharpened = clamp(cleanCenter + vec3(d), 0.0, 1.0);
 
     vec3 outColor = sharpened;
     if (vivid) {
@@ -1117,7 +1151,7 @@ private class TranscodeSession(
     private var outWidth = 1080
     private var outHeight = 1920
     private var outFps = 60
-    private var bitRate = 12_500_000
+    private var bitRate = 14_000_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1249,7 +1283,7 @@ private class TranscodeSession(
 
         val safeTargetFps = if (options.targetFps >= 60) 60 else 30
         outFps = safeTargetFps
-        bitRate = if (outFps == 60) 12_500_000 else 8_500_000
+        bitRate = if (outFps == 60) 14_000_000 else 8_500_000
     }
 
     private fun prepareAudio() {
