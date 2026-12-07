@@ -52,7 +52,7 @@ class MainActivity : ComponentActivity() {
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
 
-    private val videoPicker = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
+    private val videoPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) startBatchOptimization(uris)
     }
 
@@ -285,7 +285,7 @@ class MainActivity : ComponentActivity() {
                 cornerRadius = dp(16).toFloat()
             }
             setOnClickListener {
-                if (!isProcessing) videoPicker.launch("video/*")
+                if (!isProcessing) videoPicker.launch(arrayOf("video/*"))
             }
         }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
