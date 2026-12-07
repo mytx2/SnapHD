@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -25,7 +24,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import com.example.snaphq.video.ColorPreset
 import com.example.snaphq.video.OptimizeOptions
-import com.example.snaphq.video.ShareMode
 import com.example.snaphq.video.VideoOptimizer
 
 private val COLOR_BG = Color.parseColor("#0E1117")
@@ -43,15 +41,12 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var platformGroup: RadioGroup
     private lateinit var presetGroup: RadioGroup
-    private lateinit var shareGroup: RadioGroup
     private lateinit var pickButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
 
     private var fps30RadioId = View.NO_ID
     private var fps60RadioId = View.NO_ID
-    private var saveOnlyId = View.NO_ID
-    private var directShareId = View.NO_ID
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
 
@@ -123,15 +118,9 @@ class MainActivity : ComponentActivity() {
     private fun currentOptions(): OptimizeOptions {
         val fps = if (platformGroup.checkedRadioButtonId == fps60RadioId) 60 else 30
         val preset = presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
-        val shareMode = if (shareGroup.checkedRadioButtonId == directShareId) {
-            ShareMode.DIRECT_CHAT_SEND
-        } else {
-            ShareMode.SAVE_ONLY
-        }
         return OptimizeOptions(
             targetFps = fps,
-            colorPreset = preset,
-            shareMode = shareMode
+            colorPreset = preset
         )
     }
 
@@ -184,11 +173,7 @@ class MainActivity : ComponentActivity() {
                         "تم حفظ ${outputs.size} مقاطع في Movies/SnapHD ✓"
                     }
                     val suffix = if (failedCount > 0) " (فشل $failedCount)" else ""
-                    statusText.text = if (options.shareMode == ShareMode.DIRECT_CHAT_SEND) {
-                        "$base$suffix — جارٍ الإرسال"
-                    } else {
-                        "$base$suffix"
-                    }
+                    statusText.text = "$base$suffix"
                 }
             }
         )
@@ -210,7 +195,6 @@ class MainActivity : ComponentActivity() {
         pickButton.alpha = if (idle) 1f else 0.5f
         setGroupEnabled(platformGroup, idle)
         setGroupEnabled(presetGroup, idle)
-        setGroupEnabled(shareGroup, idle)
     }
 
     private fun setGroupEnabled(group: RadioGroup, enabled: Boolean) {
@@ -285,16 +269,6 @@ class MainActivity : ComponentActivity() {
         }
         presetGroup.check(defaultPresetId)
         content.addView(card("نمط الألوان", presetGroup), matchWrap(0, 0, 0, dp(12)))
-
-        shareGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
-        val saveOnlyRadio = styledRadio("حفظ في الاستوديو فقط (Movies/SnapHD)")
-        val directRadio = styledRadio("مشاركة مباشرة للشات (قد يضغطه سناب)")
-        saveOnlyId = saveOnlyRadio.id
-        directShareId = directRadio.id
-        shareGroup.addView(saveOnlyRadio, radioParams())
-        shareGroup.addView(directRadio, radioParams())
-        shareGroup.check(saveOnlyId)
-        content.addView(card("مسار الحفظ", shareGroup), matchWrap(0, 0, 0, dp(12)))
 
         pickButton = Button(this).apply {
             text = "اختيار فيديو أو أكثر من المعرض"
