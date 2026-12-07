@@ -25,6 +25,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import com.example.snaphq.video.ColorPreset
 import com.example.snaphq.video.OptimizeOptions
+import com.example.snaphq.video.ShareMode
 import com.example.snaphq.video.VideoOptimizer
 
 private val COLOR_BG = Color.parseColor("#0E1117")
@@ -121,7 +122,8 @@ class MainActivity : ComponentActivity() {
         val preset = presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
         return OptimizeOptions(
             targetFps = fps,
-            colorPreset = preset
+            colorPreset = preset,
+            shareMode = ShareMode.DIRECT_CHAT_SEND
         )
     }
 
@@ -174,7 +176,7 @@ class MainActivity : ComponentActivity() {
                         "تم حفظ ${outputs.size} مقاطع في Movies/SnapHD ✓"
                     }
                     val suffix = if (failedCount > 0) " (فشل $failedCount)" else ""
-                    statusText.text = "$base$suffix"
+                    statusText.text = "$base$suffix — جارٍ الإرسال"
                 }
             }
         )
