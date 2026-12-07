@@ -52,11 +52,10 @@ enum class ShareMode {
     DIRECT_CHAT_SEND
 }
 
-/** 0 = تلقائي (يحلل الـ PTS ويختار 30 أو 60) */
 const val FPS_AUTO = 0
 
 data class OptimizeOptions(
-    val targetFps: Int = FPS_AUTO,   // 0 = تلقائي | 30 | 60
+    val targetFps: Int = 60,
     val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
     val shareMode: ShareMode = ShareMode.SAVE_ONLY
 )
@@ -453,7 +452,7 @@ uniform int uColorMode;      // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;        // 0 = SDR (or HW tone-mapped), 1 = HDR10 (PQ), 2 = HLG
 uniform vec2 uTexelSize;     // (1/codedW, 1/codedH) in texture space
 uniform vec2 uOutTexelSize;  // output pixel size in texture space (uniform scale, rotation-safe)
-uniform vec2 uUvMin;         // valid UV bounds (from texMatrix) - avoids reading padding
+uniform vec2 uUvMin;
 uniform vec2 uUvMax;
 
 const vec3 LUMA709  = vec3(0.2126, 0.7152, 0.0722);
@@ -469,45 +468,20 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-// Extended Catmull-Rom (x2) merged into bilinear taps
-const float L_W_IN       =  0.546875;
-const float L_W_OUT      = -0.046875;
-const float L_O_IN       =  0.707143;
-const float L_O_OUT      =  2.75;
-
-const float SH_AMOUNT_V  = 0.56;
-const float SH_AMOUNT_N  = 0.26;
+const float SH_AMOUNT_V  = 0.55;
+const float SH_AMOUNT_N  = 0.32;
 const float SH_RADIUS    = 1.20;
 const float SH_LIMIT     = 0.06;
 const float SH_NEG_K     = 0.75;
 const float SH_MARGIN    = 0.015;
-const float MICRO_GAIN   = 0.15;
+const float MICRO_GAIN   = 0.12;
 
 const float V_VIBRANCE   = 0.24;
 const float V_SATURATION = 1.12;
 const float V_CONTRAST   = 1.06;
-const float LIFT_AMT     = 0.040;  // 0.025 light | 0.040 default | 0.060 strong
 
 float lumaOf(vec3 c) {
     return dot(c, LUMA709);
-}
-
-// Shadow/midtone lift on luma, RGB ratios preserved. Black stays 0, highlights untouched.
-vec3 snapLift(vec3 c, float amt) {
-    float y    = lumaOf(c);
-    float up   = smoothstep(0.02, 0.38, y);
-    float dn   = 1.0 - smoothstep(0.50, 0.90, y);
-    float lift = amt * up * dn;
-    float gain = (y + lift) / max(y, 0.002);
-    float maxC = max(max(c.r, max(c.g, c.b)), 0.002);
-    gain = max(1.0, min(gain, 1.0 / maxC));
-    return c * gain;
-}
-
-// Cubic S-curve: fixes 0, 0.5, 1. Slope at 0.5 equals contrast.
-vec3 snapContrast(vec3 c, float contrast) {
-    c = clamp(c, 0.0, 1.0);
-    return c + (contrast - 1.0) * 4.0 * c * (1.0 - c) * (c - 0.5);
 }
 
 float skinMask(vec3 c) {
@@ -572,40 +546,21 @@ vec3 hdrToSdr(vec3 encoded, int hdrType) {
     return clamp(rec709Oetf(mapped), 0.0, 1.0);
 }
 
-// Every read goes through here: clamped to the valid crop region (never reads padding)
-vec3 fetchRaw(vec2 uv) {
-    return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
-}
-
 vec3 fetchSdr(vec2 uv) {
-    vec3 raw = fetchRaw(uv);
+    vec3 raw = texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
     return (uHdrType > 0) ? hdrToSdr(raw, uHdrType) : raw;
 }
 
-vec3 lanczosRow(vec2 uv, float dy, float kx) {
-    vec3 s  = fetchRaw(uv + vec2(-L_O_OUT * kx, dy)) * L_W_OUT;
-    s      += fetchRaw(uv + vec2(-L_O_IN  * kx, dy)) * L_W_IN;
-    s      += fetchRaw(uv + vec2( L_O_IN  * kx, dy)) * L_W_IN;
-    s      += fetchRaw(uv + vec2( L_O_OUT * kx, dy)) * L_W_OUT;
-    return s;
-}
-
 vec3 fetchCenter(vec2 uv) {
-    float ratio = min(uOutTexelSize.x, uOutTexelSize.y) / max(min(uTexelSize.x, uTexelSize.y), 1e-6);
-    if (ratio < 1.25) {
+    if (min(uTexelSize.x, uTexelSize.y) >= min(uOutTexelSize.x, uOutTexelSize.y) * 0.8) {
         return fetchSdr(uv);
     }
-    float k  = clamp(ratio, 1.0, 3.0) * 0.5;
-    float kx = uTexelSize.x * k;
-    float ky = uTexelSize.y * k;
-
-    vec3 c  = lanczosRow(uv, -L_O_OUT * ky, kx) * L_W_OUT;
-    c      += lanczosRow(uv, -L_O_IN  * ky, kx) * L_W_IN;
-    c      += lanczosRow(uv,  L_O_IN  * ky, kx) * L_W_IN;
-    c      += lanczosRow(uv,  L_O_OUT * ky, kx) * L_W_OUT;
-
-    c = clamp(c, 0.0, 1.0);
-    return (uHdrType > 0) ? hdrToSdr(c, uHdrType) : c;
+    vec2 h = uTexelSize * 0.5;
+    vec3 s = fetchSdr(uv + vec2(-h.x, -h.y));
+    s += fetchSdr(uv + vec2( h.x, -h.y));
+    s += fetchSdr(uv + vec2(-h.x,  h.y));
+    s += fetchSdr(uv + vec2( h.x,  h.y));
+    return s * 0.25;
 }
 
 void main() {
@@ -661,16 +616,14 @@ void main() {
 
     vec3 outColor = sharpened;
     if (vivid) {
-        vec3 base = snapLift(sharpened, LIFT_AMT);
-
-        float luma = lumaOf(base);
-        float maxChannel = max(base.r, max(base.g, base.b));
-        float minChannel = min(base.r, min(base.g, base.b));
+        float luma = lumaOf(sharpened);
+        float maxChannel = max(sharpened.r, max(sharpened.g, sharpened.b));
+        float minChannel = min(sharpened.r, min(sharpened.g, sharpened.b));
         float sat = maxChannel - minChannel;
 
         float vibBoost = 1.0 + V_VIBRANCE * (1.0 - sat);
         float totalSat = mix(vibBoost * V_SATURATION, 1.0 + (vibBoost * V_SATURATION - 1.0) * 0.55, sk);
-        vec3 colored = mix(vec3(luma), base, totalSat);
+        vec3 colored = mix(vec3(luma), sharpened, totalSat);
 
         float redExcess = colored.r - max(colored.g, colored.b);
         float blueExcess = colored.b - max(colored.r, colored.g);
@@ -678,8 +631,8 @@ void main() {
         colored = mix(colored, vec3(lumaOf(colored)), 0.18 * extremeChroma);
 
         float shadowGuard = smoothstep(0.02, 0.14, luma);
-        vec3 contrasted = snapContrast(colored, V_CONTRAST);
-        outColor = clamp(mix(colored, contrasted, shadowGuard), 0.0, 1.0);
+        float cFactor = mix(1.0, V_CONTRAST, shadowGuard);
+        outColor = clamp((colored - 0.5) * cFactor + 0.5, 0.0, 1.0);
     }
 
     float flatSky = smoothstep(0.45, 0.75, lumaOf(outColor)) * (1.0 - smoothstep(0.005, 0.025, localDiff));
@@ -1213,7 +1166,6 @@ private class TranscodeSession(
     private val mvpMatrix = FloatArray(16)
     private val texMatrix = FloatArray(16)
 
-    // valid UV bounds derived from texMatrix (prevents sampling padding rows/cols)
     private var uvMinX = 0f
     private var uvMinY = 0f
     private var uvMaxX = 1f
@@ -1282,10 +1234,6 @@ private class TranscodeSession(
         return (((value + 4) / 8) * 8).coerceAtLeast(16)
     }
 
-    /**
-     * Auto FPS: reads every PTS (sorted), weighted by time.
-     * If >= 50% of the duration has frame gaps < 22ms (>= ~45fps) -> 60, else 30.
-     */
     private fun detectSourceFps(trackIndex: Int): Int {
         val ex = MediaExtractor()
         try {
@@ -1697,7 +1645,6 @@ private class TranscodeSession(
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 
-    /** Derives the valid UV rectangle (crop region) from the SurfaceTexture transform matrix. */
     private fun updateUvBounds() {
         uvTmpIn[0] = 0f; uvTmpIn[1] = 0f; uvTmpIn[2] = 0f; uvTmpIn[3] = 1f
         Matrix.multiplyMV(uvTmpA, 0, texMatrix, 0, uvTmpIn, 0)
@@ -1721,8 +1668,6 @@ private class TranscodeSession(
         GLES20.glUniform1i(uColorModeLoc, options.colorPreset.glMode)
         GLES20.glUniform1i(uHdrTypeLoc, hdrType)
 
-        // Texture-space texel size, and output pixel size in texture space using a uniform scale
-        // (longest source side / longest output side) so rotated clips get equal radius on both axes.
         val texelX = 1f / codedWidth.coerceAtLeast(1).toFloat()
         val texelY = 1f / codedHeight.coerceAtLeast(1).toFloat()
         val outStep = (maxOf(codedWidth, codedHeight).toFloat() /
