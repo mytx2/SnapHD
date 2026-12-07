@@ -1,5 +1,6 @@
 package com.example.snaphq
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -52,7 +53,20 @@ class MainActivity : ComponentActivity() {
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
 
-    private val videoPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+    private val galleryPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val uris = LinkedHashSet<Uri>()
+        data.data?.let { uris.add(it) }
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { uris.add(it) }
+            }
+        }
+        if (uris.isNotEmpty()) startBatchOptimization(uris.toList())
+    }
+
+    private val fallbackPicker = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) startBatchOptimization(uris)
     }
 
@@ -67,6 +81,20 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun launchVideoPicker() {
+        val samsungGallery = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "video/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            setPackage("com.sec.android.gallery3d")
+        }
+        try {
+            galleryPicker.launch(samsungGallery)
+        } catch (_: ActivityNotFoundException) {
+            fallbackPicker.launch("video/*")
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -285,7 +313,7 @@ class MainActivity : ComponentActivity() {
                 cornerRadius = dp(16).toFloat()
             }
             setOnClickListener {
-                if (!isProcessing) videoPicker.launch(arrayOf("video/*"))
+                if (!isProcessing) launchVideoPicker()
             }
         }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
