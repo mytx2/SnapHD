@@ -520,7 +520,7 @@ vec3 hdrToSdr(vec3 v) {
   return linearToDisplay(lin);
 }
 
-// Stage 1: clean downsample (4K -> 1080p)
+// Stage 1: crisp downsample (exact 2x2 box for 4K -> 1080p)
 vec3 sampleExt(vec2 uv) {
   return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
 }
@@ -529,20 +529,12 @@ vec3 fetchCenter(vec2 uv) {
   uv = clamp(uv, uUvMin, uUvMax);
   vec3 c;
   if (uDownRatio > 1.25) {
-    vec2 o = uTexelSize * uDownRatio * 0.35;
+    vec2 o = uTexelSize * 0.5;
     c = sampleExt(uv + vec2(-o.x, -o.y))
       + sampleExt(uv + vec2( o.x, -o.y))
       + sampleExt(uv + vec2(-o.x,  o.y))
       + sampleExt(uv + vec2( o.x,  o.y));
     c *= 0.25;
-    if (uDownRatio > 2.5) {
-      vec2 o2 = uTexelSize * uDownRatio * 0.5;
-      vec3 e = sampleExt(uv + vec2(-o2.x, 0.0))
-             + sampleExt(uv + vec2( o2.x, 0.0))
-             + sampleExt(uv + vec2(0.0, -o2.y))
-             + sampleExt(uv + vec2(0.0,  o2.y));
-      c = mix(c, e * 0.25, 0.4);
-    }
   } else {
     c = sampleExt(uv);
   }
@@ -578,9 +570,9 @@ void main() {
   vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
   bool vivid = (uColorMode == 1);
 
-  float casSharp  = vivid ? 0.68 : 0.50;
-  float clarity   = vivid ? 0.42 : 0.30;
-  float tMax      = vivid ? 0.35 : 0.30;
+  float casSharp  = vivid ? 0.88 : 0.62;
+  float clarity   = vivid ? 0.52 : 0.35;
+  float tMax      = vivid ? 0.12 : 0.10;
   float vib       = vivid ? 0.28 : 0.10;
   float satBase   = vivid ? 1.07 : 1.02;
   float contrastA = vivid ? 0.26 : 0.18;
@@ -597,8 +589,7 @@ void main() {
   vec3 mn = min(min(min(nL, nR), min(nU, nD)), c);
   vec3 mx = max(max(max(nL, nR), max(nU, nD)), c);
 
-  // Stage 3: motion-gated temporal denoise (neighborhood-clamped history)
-  float tw = 0.0;
+  // Stage 3: light motion-gated temporal denoise (noise stabilization only)
   vec3 base = c;
   if (uHasPrev > 0) {
     vec2 puv = gl_FragCoord.xy * uInvOutSize;
@@ -617,8 +608,8 @@ void main() {
     float dPix  = max(max(dc.r, dc.g), dc.b);
     float motion = max(dBlur * 1.6, dPix * 0.6);
 
-    tw = tMax * (1.0 - smoothstep(0.02, 0.07, motion));
-    vec3 pc = clamp(p, mn - 0.012, mx + 0.012);
+    float tw = tMax * (1.0 - smoothstep(0.015, 0.055, motion));
+    vec3 pc = clamp(p, mn - 0.010, mx + 0.010);
     base = mix(c, pc, tw);
   }
 
@@ -629,9 +620,9 @@ void main() {
   float peak = -1.0 / mix(8.0, 5.0, casSharp);
   vec3 w = amp * peak;
   vec3 cas = ((nL + nR + nU + nD) * w + c) / (1.0 + 4.0 * w);
-  cas = clamp(cas, mn - 0.010, mx + 0.010);
+  cas = clamp(cas, mn - 0.015, mx + 0.015);
   vec3 fine = cas - c;
-  fine *= smoothstep(0.002, 0.012, abs(luma(fine)));
+  fine *= smoothstep(0.001, 0.008, abs(luma(fine)));
   fine *= (1.0 - 0.35 * skin);
 
   // Stage 4b: wide band - clarity from a broad luma blur, soft-limited
@@ -651,9 +642,7 @@ void main() {
   float midW = smoothstep(0.05, 0.30, Lc) * (1.0 - smoothstep(0.75, 0.97, Lc));
   float clar = d * clarity * midW * (1.0 - 0.6 * skin);
 
-  // Stage 4c: keep total sharpening constant when history carries detail
-  float keep = 1.0 - tw;
-  vec3 res = base + (fine + vec3(clar)) * keep;
+  vec3 res = base + fine + vec3(clar);
 
   // Stage 6: vibrance + saturation with skin and highlight protection
   float Y = luma(res);
