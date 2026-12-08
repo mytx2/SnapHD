@@ -459,12 +459,14 @@ uniform float uDownRatio;
 uniform vec2 uUvMin;
 uniform vec2 uUvMax;
 
-const float OVERSHOOT = 0.005;
-const float T_MAX     = 0.08;
-const float K_FINE    = 0.55;
-const float K_RCAS    = 0.60;
-const float K_CLARITY = 0.45;
-const float BILAT_K   = 250.0;
+const float OVERSHOOT  = 0.010;
+const float T_MAX      = 0.08;
+const float K_FINE     = 0.65;
+const float K_RCAS     = 0.75;
+const float K_CLARITY  = 0.55;
+const float GLEAM_POS  = 0.42;
+const float GLEAM_LIFT = 0.010;
+const float BILAT_K    = 250.0;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
@@ -578,27 +580,27 @@ float rcasLuma(float e, float b, float d, float f, float h, float sharp) {
   float hitMin = mn4 / max(4.0 * mx4, 0.001);
   float hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -0.001);
   float lobe = max(-hitMin, hitMax);
-  lobe = max(-0.1875, min(lobe, 0.0)) * sharp;
+  lobe = max(-0.20, min(lobe, 0.0)) * sharp;
   return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
 }
 
-// Clean neutral highlights, rich warm textures, deep blacks, clip-safe vibrance.
+// Universal scene-safe grade: clean whites, natural skin, low-light noise guard, deep blacks.
 vec3 vividGrade(vec3 c) {
   c = clamp(c, 0.0, 1.0);
 
   // S-curve anchored at 0 and 1: deeper shadows, zero lift.
   vec3 s = c * c * (3.0 - 2.0 * c);
-  c = mix(c, s, 0.16);
+  c = mix(c, s, 0.15);
 
   float y = luma(c);
   float mx = max(c.r, max(c.g, c.b));
   float mn = min(c.r, min(c.g, c.b));
   float chroma = mx - mn;
 
-  // Near-neutral bright surfaces: remove muddy yellow/green cast.
+  // Near-neutral bright surfaces: pull off-white casts toward pure neutral.
   float hiMask = smoothstep(0.60, 0.88, y);
   float nearNeutral = 1.0 - smoothstep(0.035, 0.13, chroma);
-  c = mix(c, vec3(y), hiMask * nearNeutral * 0.70);
+  c = mix(c, vec3(y), hiMask * nearNeutral * 0.65);
 
   // Re-measure after neutralization.
   y = luma(c);
@@ -606,15 +608,20 @@ vec3 vividGrade(vec3 c) {
   mn = min(c.r, min(c.g, c.b));
   chroma = mx - mn;
 
-  // Warm hue (r >= g >= b): wood, coffee, food, skin.
+  // Skin-tone protection in BT.709 CbCr space (works across lighting & skin tones).
+  vec2 cbcr = vec2((c.b - y) / 1.8556, (c.r - y) / 1.5748);
+  float sd = length((cbcr - vec2(-0.080, 0.105)) / vec2(0.070, 0.080));
+  float skin = 1.0 - smoothstep(0.75, 1.35, sd);
+
+  // Warm non-skin textures (wood, food, coffee, autumn tones).
   float warm = step(c.g, c.r) * step(c.b, c.g);
   float warmMask = warm * smoothstep(0.10, 0.28, chroma)
-                 * (1.0 - smoothstep(0.55, 0.85, y));
-  float skin = warm * smoothstep(0.08, 0.20, chroma)
-             * (1.0 - smoothstep(0.45, 0.65, chroma)) * step(0.35, y);
+                 * (1.0 - smoothstep(0.55, 0.85, y)) * (1.0 - 0.85 * skin);
 
-  float vib = 0.16 * (1.0 - smoothstep(0.15, 0.55, chroma)) * (1.0 - 0.5 * skin);
-  float sat = 1.0 + vib + 0.14 * warmMask * (1.0 - 0.5 * skin);
+  // Low-light & highlight guard on vibrance.
+  float lumAd = smoothstep(0.04, 0.25, y) * (1.0 - 0.60 * smoothstep(0.85, 1.0, y));
+  float vib = 0.22 * (1.0 - smoothstep(0.18, 0.65, chroma)) * lumAd * (1.0 - 0.78 * skin);
+  float sat = 1.0 + vib + 0.08 * warmMask;
 
   // Clip guard: prevent neon channel clipping.
   vec3 dv = c - vec3(y);
@@ -656,20 +663,21 @@ void main() {
   float lmx = max(y0, max(max4(yN, yS, yE, yW), max4(yNW, yNE, ySW, ySE)));
   float range = lmx - lmn;
 
-  // 1 = flat surface, 0 = edge or texture.
-  float flatM = 1.0 - smoothstep(0.02, 0.07, range);
+  // Separate flat-area denoise mask from detail sharpening gate.
+  float flatDenoise = 1.0 - smoothstep(0.015, 0.045, range);
+  float sharpGate   = smoothstep(0.012, 0.045, range);
 
   // NATURAL mode: light CAS only
   if (uColorMode == 0) {
     float cas = casLuma(y0, yN, yS, yE, yW, lmn, lmx, 0.35);
     float d = clamp(cas - y0, -0.06, 0.06);
-    float yT = clamp(y0 + d, lmn - OVERSHOOT, lmx + OVERSHOOT);
+    float yT = clamp(y0 + d * sharpGate, lmn - 0.005, lmx + 0.005);
     gl_FragColor = vec4(clamp(c0 + vec3(yT - y0), 0.0, 1.0), 1.0);
     return;
   }
 
   // SNAPHD_VIVID mode:
-  // 1) Bilateral spatial denoise in flat regions only.
+  // 1) Bilateral spatial denoise in genuinely flat regions only (sky, walls, dark shadows).
   float wC = 1.5;
   float wA = bw(c0, cN, 1.0) + bw(c0, cS, 1.0) + bw(c0, cE, 1.0) + bw(c0, cW, 1.0);
   float wB = bw(c0, cNW, 0.7) + bw(c0, cNE, 0.7) + bw(c0, cSW, 0.7) + bw(c0, cSE, 0.7);
@@ -679,11 +687,11 @@ void main() {
     + cNW * bw(c0, cNW, 0.7) + cNE * bw(c0, cNE, 0.7)
     + cSW * bw(c0, cSW, 0.7) + cSE * bw(c0, cSE, 0.7);
   vec3 bilat = acc / (wC + wA + wB);
-  vec3 base = mix(c0, bilat, flatM);
+  vec3 base = mix(c0, bilat, flatDenoise * 0.70);
   float yB = luma(base);
 
   // 2) Fine band: AMD CAS at 1.0 texel.
-  float casY = casLuma(yB, yN, yS, yE, yW, min(lmn, yB), max(lmx, yB), 0.70);
+  float casY = casLuma(yB, yN, yS, yE, yW, min(lmn, yB), max(lmx, yB), 0.78);
   float dFine = casY - yB;
 
   // 3) 720p-surviving band: FSR RCAS at 1.85 texel.
@@ -691,10 +699,10 @@ void main() {
   float yRS = luma(tapFast(vec2( 0.0,  1.85)));
   float yRE = luma(tapFast(vec2( 1.85,  0.0)));
   float yRW = luma(tapFast(vec2(-1.85,  0.0)));
-  float rcasY = rcasLuma(yB, yRN, yRW, yRE, yRS, 0.55);
+  float rcasY = rcasLuma(yB, yRN, yRW, yRE, yRS, 0.68);
   float dRcas = rcasY - yB;
 
-  // 4) Medium structural band: DoG 3D clarity at 3.5 texel.
+  // 4) Medium structural band: DoG 3D clarity at 3.5 texel + upper-midtone gleam.
   float r = 3.5;
   float rd = 3.5 * 0.70710678;
   float yM0 = luma(tapFast(vec2( 0.0, -r)));
@@ -707,29 +715,32 @@ void main() {
   float yM7 = luma(tapFast(vec2( rd,  rd)));
   float blur = (yB * 2.0 + yM0 + yM1 + yM2 + yM3 + yM4 + yM5 + yM6 + yM7) / 10.0;
   float dog = yB - blur;
-  float midMask = smoothstep(0.08, 0.35, yB) * (1.0 - smoothstep(0.80, 0.98, yB));
 
-  float gate = 1.0 - 0.75 * flatM;
-  float dTot = (dFine * K_FINE + dRcas * K_RCAS + dog * K_CLARITY * midMask) * gate;
-  dTot = clamp(dTot, -0.15, 0.15);
+  float midMask   = smoothstep(0.08, 0.30, yB) * (1.0 - smoothstep(0.82, 0.97, yB));
+  float gleamMask = smoothstep(0.50, 0.64, yB) * (1.0 - smoothstep(0.84, 0.94, yB));
+  float dGleam    = max(dog, 0.0) * GLEAM_POS * gleamMask;
+
+  float dTot = (dFine * K_FINE + dRcas * K_RCAS + dog * K_CLARITY * midMask + dGleam) * sharpGate;
+  dTot = clamp(dTot, -0.20, 0.20);
 
   // Halo guard: clamp to local neighborhood extrema.
   float gmn = min(lmn, min(min4(yRN, yRS, yRE, yRW), min(min4(yM0, yM1, yM2, yM3), min4(yM4, yM5, yM6, yM7))));
   float gmx = max(lmx, max(max4(yRN, yRS, yRE, yRW), max(max4(yM0, yM1, yM2, yM3), max4(yM4, yM5, yM6, yM7))));
   float yOut = clamp(yB + dTot, gmn - OVERSHOOT, gmx + OVERSHOOT);
+  float dGleamLift = GLEAM_LIFT * gleamMask * sharpGate;
 
-  vec3 col = clamp(base + vec3(yOut - yB), 0.0, 1.0);
+  vec3 col = clamp(base + vec3((yOut - yB) + dGleamLift), 0.0, 1.0);
 
-  // 5) Color: clean neutral whites, rich warm textures, deep blacks.
+  // 5) Color: clean neutral whites, natural skin, rich universal vibrance, deep blacks.
   col = vividGrade(col);
 
-  // 6) Ultra-low temporal blend: flat and static pixels only.
+  // 6) Ultra-low temporal blend: flat and static pixels only (zero ghosting).
   if (uHasPrev > 0) {
     vec3 prev = texture2D(sPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
     vec3 ad = abs(prev - col);
     float dMax = max(ad.r, max(ad.g, ad.b));
     float motion = smoothstep(0.012, 0.05, dMax);
-    float t = T_MAX * flatM * (1.0 - motion);
+    float t = T_MAX * flatDenoise * (1.0 - motion);
     col = mix(col, prev, t);
   }
 
