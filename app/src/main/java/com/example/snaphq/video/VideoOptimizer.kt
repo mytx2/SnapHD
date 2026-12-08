@@ -448,6 +448,9 @@ precision highp float;
 
 varying vec2 vTextureCoord;
 uniform samplerExternalOES sTexture;
+uniform sampler2D sPrevTex;
+uniform int uHasPrev;
+uniform vec2 uInvOutSize;
 uniform int uColorMode;      // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;        // 0 = SDR (or HW tone-mapped), 1 = HDR10 (PQ), 2 = HLG
 uniform vec2 uTexelSize;     // (1/codedW, 1/codedH) in texture space
@@ -476,6 +479,10 @@ const float SH_LIMIT     = 0.065;
 const float SH_NEG_K     = 0.75;
 const float SH_MARGIN    = 0.015;
 const float MICRO_GAIN   = 0.12;
+
+const float TD_STRENGTH  = 0.25;
+const float TD_LO        = 0.012;
+const float TD_HI        = 0.045;
 
 const float V_VIBRANCE   = 0.24;
 const float V_SATURATION = 1.12;
@@ -647,9 +654,36 @@ void main() {
 
     float flatSky = smoothstep(0.45, 0.75, lumaOf(outColor)) * (1.0 - smoothstep(0.005, 0.025, localDiff));
     float staticPattern = fract(dot(floor(gl_FragCoord.xy), vec2(0.5, 0.25))) - 0.375;
-    outColor += staticPattern * (0.5 / 255.0) * flatSky;
+    outColor = clamp(outColor + staticPattern * (0.5 / 255.0) * flatSky, 0.0, 1.0);
+
+    if (uHasPrev > 0) {
+        vec2 outUv = gl_FragCoord.xy * uInvOutSize;
+        vec3 prev = texture2D(sPrevTex, outUv).rgb;
+        float diff = max(abs(outColor.r - prev.r), max(abs(outColor.g - prev.g), abs(outColor.b - prev.b)));
+        float staticWeight = (1.0 - smoothstep(TD_LO, TD_HI, diff)) * TD_STRENGTH;
+        outColor = mix(outColor, prev, staticWeight);
+    }
 
     gl_FragColor = vec4(clamp(outColor, 0.0, 1.0), 1.0);
+}
+""".trimIndent()
+
+private val BLIT_VERTEX_SHADER = """
+attribute vec4 aPosition;
+attribute vec4 aTextureCoord;
+varying vec2 vTexCoord;
+void main() {
+    gl_Position = aPosition;
+    vTexCoord = aTextureCoord.xy;
+}
+""".trimIndent()
+
+private val BLIT_FRAGMENT_SHADER = """
+precision mediump float;
+varying vec2 vTexCoord;
+uniform sampler2D sTex;
+void main() {
+    gl_FragColor = texture2D(sTex, vTexCoord);
 }
 """.trimIndent()
 
@@ -1204,12 +1238,21 @@ private class TranscodeSession(
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var colorProgram = 0
+    private var blitProgram = 0
     private var oesTextureId = 0
+    private val pingFbos = IntArray(2)
+    private val pingTexs = IntArray(2)
+    private var pingIdx = 0
+    private var hasPrevFrame = false
+
     private var aPositionLoc = 0
     private var aTexCoordLoc = 0
     private var uMvpLoc = 0
     private var uTexLoc = 0
     private var uSamplerLoc = 0
+    private var uPrevTexLoc = 0
+    private var uHasPrevLoc = 0
+    private var uInvOutSizeLoc = 0
     private var uColorModeLoc = 0
     private var uHdrTypeLoc = 0
     private var uTexelSizeLoc = 0
@@ -1217,6 +1260,11 @@ private class TranscodeSession(
     private var uDownRatioLoc = 0
     private var uUvMinLoc = 0
     private var uUvMaxLoc = 0
+
+    private var bPositionLoc = 0
+    private var bTexCoordLoc = 0
+    private var bTexLoc = 0
+
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     private val quadTexCoords = GlUtil.createFloatBuffer(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
 
@@ -1640,6 +1688,9 @@ private class TranscodeSession(
         uMvpLoc = GLES20.glGetUniformLocation(colorProgram, "uMvpMatrix")
         uTexLoc = GLES20.glGetUniformLocation(colorProgram, "uTexMatrix")
         uSamplerLoc = GLES20.glGetUniformLocation(colorProgram, "sTexture")
+        uPrevTexLoc = GLES20.glGetUniformLocation(colorProgram, "sPrevTex")
+        uHasPrevLoc = GLES20.glGetUniformLocation(colorProgram, "uHasPrev")
+        uInvOutSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uInvOutSize")
         uColorModeLoc = GLES20.glGetUniformLocation(colorProgram, "uColorMode")
         uHdrTypeLoc = GLES20.glGetUniformLocation(colorProgram, "uHdrType")
         uTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uTexelSize")
@@ -1647,6 +1698,11 @@ private class TranscodeSession(
         uDownRatioLoc = GLES20.glGetUniformLocation(colorProgram, "uDownRatio")
         uUvMinLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMin")
         uUvMaxLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMax")
+
+        blitProgram = GlUtil.createProgram(BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
+        bPositionLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
+        bTexCoordLoc = GLES20.glGetAttribLocation(blitProgram, "aTextureCoord")
+        bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -1656,6 +1712,30 @@ private class TranscodeSession(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        GLES20.glGenFramebuffers(2, pingFbos, 0)
+        GLES20.glGenTextures(2, pingTexs, 0)
+        for (i in 0 until 2) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[i])
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, outWidth, outHeight, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+            )
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[i])
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, pingTexs[i], 0
+            )
+            if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                throw RuntimeException("Temporal FBO incomplete")
+            }
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
         val thread = HandlerThread("SnapHD-FrameListener").apply { start() }
         frameThread = thread
@@ -1684,6 +1764,8 @@ private class TranscodeSession(
     }
 
     private fun drawColorPass() {
+        val prevIdx = 1 - pingIdx
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[pingIdx])
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -1692,6 +1774,13 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glUniform1i(uSamplerLoc, 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[prevIdx])
+        GLES20.glUniform1i(uPrevTexLoc, 1)
+        GLES20.glUniform1i(uHasPrevLoc, if (hasPrevFrame) 1 else 0)
+        GLES20.glUniform2f(uInvOutSizeLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
+
         GLES20.glUniform1i(uColorModeLoc, options.colorPreset.glMode)
         GLES20.glUniform1i(uHdrTypeLoc, hdrType)
 
@@ -1715,7 +1804,27 @@ private class TranscodeSession(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, outWidth, outHeight)
+        GLES20.glUseProgram(blitProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[pingIdx])
+        GLES20.glUniform1i(bTexLoc, 0)
+        GLES20.glEnableVertexAttribArray(bPositionLoc)
+        GLES20.glVertexAttribPointer(bPositionLoc, 2, GLES20.GL_FLOAT, false, 8, quadVertices)
+        GLES20.glEnableVertexAttribArray(bTexCoordLoc)
+        GLES20.glVertexAttribPointer(bTexCoordLoc, 2, GLES20.GL_FLOAT, false, 8, quadTexCoords)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(bPositionLoc)
+        GLES20.glDisableVertexAttribArray(bTexCoordLoc)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+
+        pingIdx = prevIdx
+        hasPrevFrame = true
     }
 
     private fun buildCleanDecoderFormat(src: MediaFormat): MediaFormat {
@@ -1950,8 +2059,6 @@ private class TranscodeSession(
     }
 
     private fun emitFrame(gridNs: Long) {
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        GLES20.glViewport(0, 0, outWidth, outHeight)
         drawColorPass()
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
@@ -1981,9 +2088,13 @@ private class TranscodeSession(
 
         try {
             if (colorProgram != 0) GLES20.glDeleteProgram(colorProgram)
+            if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+            GLES20.glDeleteFramebuffers(2, pingFbos, 0)
+            GLES20.glDeleteTextures(2, pingTexs, 0)
         } catch (ignored: Exception) {}
         colorProgram = 0
+        blitProgram = 0
         oesTextureId = 0
 
         try {
