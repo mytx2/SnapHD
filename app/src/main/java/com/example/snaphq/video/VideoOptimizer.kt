@@ -1168,7 +1168,7 @@ private class TranscodeSession(
     private var outWidth = 544
     private var outHeight = 960
     private var outFps = 60
-    private var bitRate = 6_500_000
+    private var bitRate = 2_450_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1345,7 +1345,7 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
-        bitRate = if (outFps == 60) 6_500_000 else 4_500_000
+        bitRate = if (outFps == 60) 2_450_000 else 1_800_000
     }
 
     private fun prepareAudio() {
@@ -1464,8 +1464,8 @@ private class TranscodeSession(
         outputUri = null
     }
 
-    private fun buildEncoderFormat(advanced: Boolean): MediaFormat {
-        val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight)
+    private fun buildEncoderFormat(mime: String, advanced: Boolean): MediaFormat {
+        val f = MediaFormat.createVideoFormat(mime, outWidth, outHeight)
         f.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -1484,13 +1484,23 @@ private class TranscodeSession(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
             )
-            f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-            val level = if (outFps >= 60) {
-                MediaCodecInfo.CodecProfileLevel.AVCLevel32
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                val level = if (outFps >= 60) {
+                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
+                } else {
+                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31
+                }
+                f.setInteger(MediaFormat.KEY_LEVEL, level)
             } else {
-                MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                val level = if (outFps >= 60) {
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel32
+                } else {
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                }
+                f.setInteger(MediaFormat.KEY_LEVEL, level)
             }
-            f.setInteger(MediaFormat.KEY_LEVEL, level)
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
@@ -1509,39 +1519,44 @@ private class TranscodeSession(
     }
 
     private fun createEncoder() {
-        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
-        val candidates = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+        val mimesToTry = listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+        val allInfos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
             .filter { isHardwareEncoderInfo(it) }
-            .filter { info -> info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
             .sortedBy { if (isQualcommCodec(it.name)) 0 else 1 }
 
-        for (info in candidates) {
-            var codec: MediaCodec? = null
-            try {
-                codec = MediaCodec.createByCodecName(info.name)
+        for (mime in mimesToTry) {
+            val candidates = allInfos.filter { info ->
+                info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }
+            for (info in candidates) {
+                var codec: MediaCodec? = null
                 try {
-                    codec.configure(buildEncoderFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec = MediaCodec.createByCodecName(info.name)
+                    try {
+                        codec.configure(buildEncoderFormat(mime, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    } catch (e: Exception) {
+                        codec.reset()
+                        codec.configure(buildEncoderFormat(mime, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    }
+                    val surface = codec.createInputSurface()
+                    codec.start()
+                    encoder = codec
+                    encoderInputSurface = surface
+                    return
                 } catch (e: Exception) {
-                    codec.reset()
-                    codec.configure(buildEncoderFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    try { codec?.release() } catch (_: Exception) {}
                 }
-                val surface = codec.createInputSurface()
-                codec.start()
-                encoder = codec
-                encoderInputSurface = surface
-                return
-            } catch (e: Exception) {
-                try { codec?.release() } catch (_: Exception) {}
             }
         }
 
-        var fallback = MediaCodec.createEncoderByType(mime)
+        val fallbackMime = MediaFormat.MIMETYPE_VIDEO_AVC
+        var fallback = MediaCodec.createEncoderByType(fallbackMime)
         try {
-            fallback.configure(buildEncoderFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            fallback.configure(buildEncoderFormat(fallbackMime, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
             fallback.release()
-            fallback = MediaCodec.createEncoderByType(mime)
-            fallback.configure(buildEncoderFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            fallback = MediaCodec.createEncoderByType(fallbackMime)
+            fallback.configure(buildEncoderFormat(fallbackMime, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         encoder = fallback
         encoderInputSurface = fallback.createInputSurface()
