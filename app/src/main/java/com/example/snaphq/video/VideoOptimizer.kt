@@ -520,7 +520,7 @@ vec3 hdrToSdr(vec3 v) {
   return linearToDisplay(lin);
 }
 
-// Stage 1: crisp downsample (exact 2x2 box for 4K -> 1080p)
+// Stage 1: clean 2x2 downsample for 4K -> 1080p
 vec3 sampleExt(vec2 uv) {
   return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
 }
@@ -541,128 +541,183 @@ vec3 fetchCenter(vec2 uv) {
   return hdrToSdr(c);
 }
 
-vec3 fetchLow(vec2 uv) {
+vec3 fetchFast(vec2 uv) {
   return hdrToSdr(sampleExt(uv));
 }
 
-// Stage 5: skin tone mask (YCbCr box, soft edges)
-float skinMask(vec3 c) {
-  float y  = luma(c);
-  float cb = 0.5 - 0.1687 * c.r - 0.3313 * c.g + 0.5 * c.b;
-  float cr = 0.5 + 0.5 * c.r - 0.4187 * c.g - 0.0813 * c.b;
-  float mCb = smoothstep(0.28, 0.31, cb) * (1.0 - smoothstep(0.47, 0.50, cb));
-  float mCr = smoothstep(0.50, 0.53, cr) * (1.0 - smoothstep(0.67, 0.70, cr));
-  float ord = smoothstep(0.0, 0.03, c.r - c.g) * smoothstep(-0.01, 0.02, c.g - c.b);
-  float lum = smoothstep(0.08, 0.20, y) * (1.0 - smoothstep(0.92, 1.0, y));
-  return mCb * mCr * ord * lum;
-}
-
-// Stage 7: cinematic contrast (identity at both ends, no clipping)
-float contrastDelta(float x, float amt) {
-  float t = clamp((x - 0.08) / 0.84, 0.0, 1.0);
-  float s = t * t * (3.0 - 2.0 * t);
-  float d = s - t;
-  d = (d < 0.0) ? d * 0.5 : d;
-  return amt * 0.84 * d;
+// AMD CAS scalar delta
+float casDelta(float e, float sumCross, float mn, float mx, float sharp) {
+  float amp  = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+  float w    = -amp / mix(8.0, 5.0, sharp);
+  float rcpW = 1.0 / (1.0 + 4.0 * w);
+  return (sumCross - 4.0 * e) * w * rcpW;
 }
 
 void main() {
   vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
   bool vivid = (uColorMode == 1);
 
-  float casSharp  = vivid ? 0.88 : 0.62;
-  float clarity   = vivid ? 0.52 : 0.35;
-  float tMax      = vivid ? 0.12 : 0.10;
-  float vib       = vivid ? 0.28 : 0.10;
-  float satBase   = vivid ? 1.07 : 1.02;
-  float contrastA = vivid ? 0.26 : 0.18;
+  float casSharp   = vivid ? 0.52 : 0.35;
+  float rcasSharp  = vivid ? 0.60 : 0.30;
+  float coarseGain = vivid ? 0.85 : 0.45;
+  float denoiseAmt = vivid ? 0.65 : 0.35;
+  float tMax       = vivid ? 0.08 : 0.10;
+  float clarityAmt = vivid ? 0.34 : 0.18;
+  float gleamPos   = vivid ? 0.45 : 0.15;
+  float gleamLift  = vivid ? 0.012 : 0.0;
+  float sCurveAmt  = vivid ? 0.14 : 0.08;
+  float vibAmt     = vivid ? 0.26 : 0.08;
 
-  // Stage 1/2: center + cross neighborhood at output texel spacing
-  vec2 ox = vec2(uOutTexelSize.x, 0.0);
-  vec2 oy = vec2(0.0, uOutTexelSize.y);
-  vec3 c  = fetchCenter(uv);
-  vec3 nL = fetchCenter(uv - ox);
-  vec3 nR = fetchCenter(uv + ox);
-  vec3 nU = fetchCenter(uv - oy);
-  vec3 nD = fetchCenter(uv + oy);
+  const float OVERSHOOT   = 0.004;
+  const float GATE_LO     = 0.020;
+  const float GATE_HI     = 0.070;
+  const float FLAT_LO     = 0.018;
+  const float FLAT_HI     = 0.060;
+  const float BIL_K       = 247.0;
+  const float T_MOTION_LO = 0.012;
+  const float T_MOTION_HI = 0.045;
+  const float SKIN_PROT   = 0.80;
+  const float WARM_PROT   = 0.35;
+  const vec2  SKIN_C      = vec2(-0.080, 0.105);
+  const vec2  SKIN_R      = vec2( 0.070, 0.080);
 
-  vec3 mn = min(min(min(nL, nR), min(nU, nD)), c);
-  vec3 mx = max(max(max(nL, nR), max(nU, nD)), c);
+  vec2 px = uOutTexelSize;
 
-  // Stage 3: light motion-gated temporal denoise (noise stabilization only)
-  vec3 base = c;
+  // Center + 3x3 fine neighborhood (1.0 px output spacing)
+  vec3 cE  = fetchCenter(uv);
+  float lE = luma(cE);
+
+  vec3 cNW = fetchCenter(uv + vec2(-1.0, -1.0) * px);
+  vec3 cN  = fetchCenter(uv + vec2( 0.0, -1.0) * px);
+  vec3 cNE = fetchCenter(uv + vec2( 1.0, -1.0) * px);
+  vec3 cW  = fetchCenter(uv + vec2(-1.0,  0.0) * px);
+  vec3 cEa = fetchCenter(uv + vec2( 1.0,  0.0) * px);
+  vec3 cSW = fetchCenter(uv + vec2(-1.0,  1.0) * px);
+  vec3 cS  = fetchCenter(uv + vec2( 0.0,  1.0) * px);
+  vec3 cSE = fetchCenter(uv + vec2( 1.0,  1.0) * px);
+
+  float lNW = luma(cNW), lN = luma(cN), lNE = luma(cNE);
+  float lW  = luma(cW),                 lEa = luma(cEa);
+  float lSW = luma(cSW), lS = luma(cS), lSE = luma(cSE);
+
+  // Coarse 720p-band ring (1.85 px output spacing)
+  vec2 cp = px * 1.85;
+  vec2 cd = cp * 0.7071;
+  float rN  = luma(fetchFast(uv + vec2( 0.0, -cp.y)));
+  float rS  = luma(fetchFast(uv + vec2( 0.0,  cp.y)));
+  float rW  = luma(fetchFast(uv + vec2(-cp.x,  0.0)));
+  float rE  = luma(fetchFast(uv + vec2( cp.x,  0.0)));
+  float rNW = luma(fetchFast(uv + vec2(-cd.x, -cd.y)));
+  float rNE = luma(fetchFast(uv + vec2( cd.x, -cd.y)));
+  float rSW = luma(fetchFast(uv + vec2(-cd.x,  cd.y)));
+  float rSE = luma(fetchFast(uv + vec2( cd.x,  cd.y)));
+
+  // Wide diagonal taps (~3.7 px output spacing for clarity)
+  vec2 wp = px * 2.60;
+  float wNW = luma(fetchFast(uv + vec2(-wp.x, -wp.y)));
+  float wNE = luma(fetchFast(uv + vec2( wp.x, -wp.y)));
+  float wSW = luma(fetchFast(uv + vec2(-wp.x,  wp.y)));
+  float wSE = luma(fetchFast(uv + vec2( wp.x,  wp.y)));
+
+  // Local statistics
+  float mn3 = min(min(min(lNW, lN), min(lNE, lW)), min(min(lEa, lSW), min(lS, lSE)));
+  mn3 = min(mn3, lE);
+  float mx3 = max(max(max(lNW, lN), max(lNE, lW)), max(max(lEa, lSW), max(lS, lSE)));
+  mx3 = max(mx3, lE);
+
+  float mnR = min(min(min(rN, rS), min(rW, rE)), min(min(rNW, rNE), min(rSW, rSE)));
+  mnR = min(mnR, lE);
+  float mxR = max(max(max(rN, rS), max(rW, rE)), max(max(rNW, rNE), max(rSW, rSE)));
+  mxR = max(mxR, lE);
+
+  float lo = min(mn3, mnR);
+  float hi = max(mx3, mxR);
+  float gate  = smoothstep(GATE_LO, GATE_HI, hi - lo);
+  float flatW = 1.0 - smoothstep(FLAT_LO, FLAT_HI, mx3 - mn3);
+
+  // Stage 1: edge-aware bilateral denoise, gated to flat areas only
+  vec3  acc = cE;
+  float ws  = 1.0;
+  float d; float w;
+  d = lNW - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cNW * w; ws += w;
+  d = lN  - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cN  * w; ws += w;
+  d = lNE - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cNE * w; ws += w;
+  d = lW  - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cW  * w; ws += w;
+  d = lEa - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cEa * w; ws += w;
+  d = lSW - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cSW * w; ws += w;
+  d = lS  - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cS  * w; ws += w;
+  d = lSE - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cSE * w; ws += w;
+  vec3 base = mix(cE, acc / ws, denoiseAmt * flatW);
+
+  // Stage 2: ultra-low temporal blend (tMax <= 0.10, zero ghosting)
   if (uHasPrev > 0) {
-    vec2 puv = gl_FragCoord.xy * uInvOutSize;
-    vec2 px = vec2(uInvOutSize.x, 0.0);
-    vec2 py = vec2(0.0, uInvOutSize.y);
-    vec3 p = texture2D(sPrevTex, puv).rgb;
-    vec3 pBlur = (p
-      + texture2D(sPrevTex, puv - px).rgb
-      + texture2D(sPrevTex, puv + px).rgb
-      + texture2D(sPrevTex, puv - py).rgb
-      + texture2D(sPrevTex, puv + py).rgb) * 0.2;
-    vec3 cBlur = (c + nL + nR + nU + nD) * 0.2;
-
-    float dBlur = abs(luma(cBlur) - luma(pBlur));
-    vec3  dc    = abs(c - p);
-    float dPix  = max(max(dc.r, dc.g), dc.b);
-    float motion = max(dBlur * 1.6, dPix * 0.6);
-
-    float tw = tMax * (1.0 - smoothstep(0.015, 0.055, motion));
-    vec3 pc = clamp(p, mn - 0.010, mx + 0.010);
-    base = mix(c, pc, tw);
+    vec3  pv    = texture2D(sPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
+    vec3  ad    = abs(pv - base);
+    float dm    = max(ad.r, max(ad.g, ad.b));
+    float still = 1.0 - smoothstep(T_MOTION_LO, T_MOTION_HI, dm);
+    float tw    = min(tMax, tMax * still * (0.35 + 0.65 * flatW));
+    base = mix(base, pv, tw);
   }
+  float lB = luma(base);
 
-  float skin = skinMask(base);
+  // Stage 3: multi-scale sharpening (fine 1080p CAS + 720p-band RCAS)
+  float dFine   = casDelta(lE, lN + lW + lEa + lS, mn3, mx3, casSharp);
+  float dCoarse = casDelta(lE, rN + rS + rW + rE, mnR, mxR, rcasSharp) * coarseGain;
+  float dSharp  = (dFine + dCoarse) * gate;
 
-  // Stage 4a: fine band - CAS style adaptive sharpen with anti-ringing clamp
-  vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-  float peak = -1.0 / mix(8.0, 5.0, casSharp);
-  vec3 w = amp * peak;
-  vec3 cas = ((nL + nR + nU + nD) * w + c) / (1.0 + 4.0 * w);
-  cas = clamp(cas, mn - 0.015, mx + 0.015);
-  vec3 fine = cas - c;
-  fine *= smoothstep(0.001, 0.008, abs(luma(fine)));
-  fine *= (1.0 - 0.35 * skin);
+  // Stage 4: clarity and upper-midtone gleam
+  float lBlur  = (2.0 * lE + rN + rS + rW + rE + rNW + rNE + rSW + rSE
+                  + 1.5 * (wNW + wNE + wSW + wSE)) / 16.0;
+  float detail = lE - lBlur;
 
-  // Stage 4b: wide band - clarity from a broad luma blur, soft-limited
-  float Lc = luma(c);
-  float Lc5 = luma((c + nL + nR + nU + nD) * 0.2);
-  vec2 r1 = uOutTexelSize * 3.0;
-  vec2 r2 = uOutTexelSize * 2.2;
-  float lowSum =
-      luma(fetchLow(uv + vec2( r1.x, 0.0))) + luma(fetchLow(uv + vec2(-r1.x, 0.0)))
-    + luma(fetchLow(uv + vec2(0.0,  r1.y))) + luma(fetchLow(uv + vec2(0.0, -r1.y)))
-    + luma(fetchLow(uv + vec2( r2.x,  r2.y))) + luma(fetchLow(uv + vec2(-r2.x,  r2.y)))
-    + luma(fetchLow(uv + vec2( r2.x, -r2.y))) + luma(fetchLow(uv + vec2(-r2.x, -r2.y)));
-  float low = 0.25 * Lc5 + 0.75 * (lowSum * 0.125);
-  float d = Lc - low;
-  const float lim = 0.10;
-  d = d * lim / (lim + abs(d));
-  float midW = smoothstep(0.05, 0.30, Lc) * (1.0 - smoothstep(0.75, 0.97, Lc));
-  float clar = d * clarity * midW * (1.0 - 0.6 * skin);
+  float midMask   = smoothstep(0.10, 0.30, lE) * (1.0 - smoothstep(0.82, 0.97, lE));
+  float gleamMask = smoothstep(0.50, 0.62, lE) * (1.0 - smoothstep(0.82, 0.92, lE));
 
-  vec3 res = base + fine + vec3(clar);
+  float dClarity = detail * clarityAmt * midMask * gate;
+  float dGleam   = max(detail, 0.0) * gleamPos * gleamMask * gate;
 
-  // Stage 6: vibrance + saturation with skin and highlight protection
-  float Y = luma(res);
-  float mxc = max(max(res.r, res.g), res.b);
-  float mnc = min(min(res.r, res.g), res.b);
-  float sat = (mxc - mnc) / max(mxc, 1e-3);
-  float gain = 1.0 + vib * (1.0 - sat) * (1.0 - 0.85 * skin)
-                   + (satBase - 1.0) * (1.0 - 0.6 * skin);
-  gain = 1.0 + (gain - 1.0) * (1.0 - 0.7 * smoothstep(0.85, 1.0, Y));
-  res = mix(vec3(Y), res, gain);
+  // Stage 5: strict local min/max overshoot clamp (zero white halos)
+  float lDet    = clamp(lB + dSharp + dClarity + dGleam, lo - OVERSHOOT, hi + OVERSHOOT);
+  float dDetail = lDet - lB;
 
-  // Stage 7: cinematic S-curve applied as a luma delta
-  float Y2 = clamp(luma(res), 0.0, 1.0);
-  res += vec3(contrastDelta(Y2, contrastA));
+  // Stage 6: S-curve (blacks stay deep, never lifted) + subtle gleam lift
+  float lT    = clamp(lDet, 0.0, 1.0);
+  float sc    = lT * lT * (3.0 - 2.0 * lT);
+  float dTone = (sc - lT) * sCurveAmt + gleamLift * gleamMask * gate;
 
-  // Stage 8: tiny static dither against banding, then hard clamp
+  vec3 rgb = clamp(base + vec3(dDetail + dTone), 0.0, 1.0);
+
+  // Stage 7: luminance-adaptive vibrance + skin/warm protection + clip guard
+  float Y   = luma(rgb);
+  float mxc = max(rgb.r, max(rgb.g, rgb.b));
+  float mnc = min(rgb.r, min(rgb.g, rgb.b));
+  float chr = mxc - mnc;
+
+  vec2  cbcr = vec2((rgb.b - Y) / 1.8556, (rgb.r - Y) / 1.5748);
+  float sd   = length((cbcr - SKIN_C) / SKIN_R);
+  float skin = 1.0 - smoothstep(0.75, 1.35, sd);
+  float warm = 1.0 - smoothstep(1.40, 3.00, sd);
+  float prot = max(SKIN_PROT * skin, WARM_PROT * warm);
+
+  float lumAd  = smoothstep(0.05, 0.28, Y) * (1.0 - 0.6 * smoothstep(0.85, 1.0, Y));
+  float lowSat = 1.0 - smoothstep(0.20, 0.70, chr);
+  float v = vibAmt * (0.35 + 0.65 * lowSat) * lumAd * (1.0 - prot);
+  float s = 1.0 + v;
+
+  vec3 dv  = rgb - vec3(Y);
+  vec3 lim = vec3(1.0e4);
+  if (dv.r > 1e-5) lim.r = (1.0 - Y) / dv.r; else if (dv.r < -1e-5) lim.r = -Y / dv.r;
+  if (dv.g > 1e-5) lim.g = (1.0 - Y) / dv.g; else if (dv.g < -1e-5) lim.g = -Y / dv.g;
+  if (dv.b > 1e-5) lim.b = (1.0 - Y) / dv.b; else if (dv.b < -1e-5) lim.b = -Y / dv.b;
+  s = max(1.0, min(s, min(lim.r, min(lim.g, lim.b))));
+
+  rgb = vec3(Y) + dv * s;
+
+  // Stage 8: tiny static dither against 8-bit banding
   float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  res += (h - 0.5) * (0.8 / 255.0);
+  rgb += (h - 0.5) * (0.8 / 255.0);
 
-  gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
+  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
 
