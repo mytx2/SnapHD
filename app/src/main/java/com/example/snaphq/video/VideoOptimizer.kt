@@ -472,21 +472,24 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-const float SH_AMOUNT_V  = 0.60;
-const float SH_AMOUNT_N  = 0.35;
+// Dual-scale perceptual HD-look sharpening + local clarity (3D pop)
+const float SH_AMOUNT_V  = 0.48;
+const float SH_AMOUNT_N  = 0.28;
 const float SH_RADIUS    = 1.00;
-const float SH_LIMIT     = 0.065;
+const float CL_AMOUNT_V  = 0.22;
+const float CL_RADIUS    = 2.60;
+const float SH_LIMIT     = 0.075;
 const float SH_NEG_K     = 0.75;
-const float SH_MARGIN    = 0.015;
-const float MICRO_GAIN   = 0.12;
+const float SH_MARGIN    = 0.020;
+const float MICRO_GAIN   = 0.14;
 
-const float TD_STRENGTH  = 0.25;
+const float TD_STRENGTH  = 0.22;
 const float TD_LO        = 0.012;
 const float TD_HI        = 0.045;
 
-const float V_VIBRANCE   = 0.24;
+const float V_VIBRANCE   = 0.26;
 const float V_SATURATION = 1.12;
-const float V_CONTRAST   = 1.06;
+const float V_CONTRAST   = 1.09;
 
 float lumaOf(vec3 c) {
     return dot(c, LUMA709);
@@ -609,6 +612,19 @@ void main() {
     float B = c * 0.36 + (l + r + u + d) * 0.16;
     float h = c - B;
 
+    // Mid-radius local clarity for 3D depth pop
+    float clDiff = 0.0;
+    if (vivid) {
+        vec2 oc = uOutTexelSize * CL_RADIUS;
+        float clBlur = (
+            lumaLite(uv + vec2(-oc.x,  oc.y)) +
+            lumaLite(uv + vec2( oc.x,  oc.y)) +
+            lumaLite(uv + vec2(-oc.x, -oc.y)) +
+            lumaLite(uv + vec2( oc.x, -oc.y))
+        ) * 0.25;
+        clDiff = c - (c * 0.30 + clBlur * 0.70);
+    }
+
     float mn = min(min(min(l, r), min(u, d)), min(min(ul, ur), min(dl, dr)));
     float mx = max(max(max(l, r), max(u, d)), max(max(ul, ur), max(dl, dr)));
     mn = min(mn, c);
@@ -617,13 +633,16 @@ void main() {
 
     float gate = smoothstep(0.010, 0.040, rng);
     gate *= 1.0 - 0.5 * smoothstep(0.30, 0.70, rng);
-    float wS = smoothstep(0.05, 0.28, c);
+    float wS = smoothstep(0.04, 0.26, c);
     float wH = 1.0 - 0.5 * smoothstep(0.82, 0.98, c);
     float t  = 2.0 * c - 1.0;
     float micro = vivid ? (1.0 + MICRO_GAIN * (1.0 - t * t)) : 1.0;
 
     float sharpAmt = (vivid ? SH_AMOUNT_V : SH_AMOUNT_N) * (1.0 - 0.30 * sk);
     float dd = h * sharpAmt * micro * gate * wS * wH;
+    if (vivid) {
+        dd += clDiff * CL_AMOUNT_V * (1.0 - 0.45 * sk) * wS * wH;
+    }
     if (dd < 0.0) dd *= SH_NEG_K;
 
     dd = dd / (1.0 + abs(dd) / SH_LIMIT);
@@ -1197,12 +1216,12 @@ private class TranscodeSession(
     private var hdrType = 0
     private var lastReportedPercent = -2
 
-    private var codedWidth = 544
-    private var codedHeight = 960
-    private var outWidth = 544
-    private var outHeight = 960
+    private var codedWidth = 1080
+    private var codedHeight = 1920
+    private var outWidth = 1080
+    private var outHeight = 1920
     private var outFps = 60
-    private var bitRate = 2_450_000
+    private var bitRate = 12_500_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1369,15 +1388,15 @@ private class TranscodeSession(
         val displayHeight = if (swap) codedWidth else codedHeight
 
         if (displayWidth > displayHeight) {
-            val scale = minOf(1f, 960f / displayWidth.toFloat(), 544f / displayHeight.toFloat())
+            val scale = minOf(1f, 1920f / displayWidth.toFloat(), 1080f / displayHeight.toFloat())
             outWidth = roundTo8((displayWidth * scale).roundToInt())
             outHeight = roundTo8((displayHeight * scale).roundToInt())
         } else if (displayHeight > displayWidth) {
-            val scale = minOf(1f, 544f / displayWidth.toFloat(), 960f / displayHeight.toFloat())
+            val scale = minOf(1f, 1080f / displayWidth.toFloat(), 1920f / displayHeight.toFloat())
             outWidth = roundTo8((displayWidth * scale).roundToInt())
             outHeight = roundTo8((displayHeight * scale).roundToInt())
         } else {
-            val side = roundTo8(minOf(displayWidth, 544))
+            val side = roundTo8(minOf(displayWidth, 1080))
             outWidth = side
             outHeight = side
         }
@@ -1393,7 +1412,7 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
-        bitRate = if (outFps == 60) 2_450_000 else 1_800_000
+        bitRate = if (outFps == 60) 12_500_000 else 8_500_000
     }
 
     private fun prepareAudio() {
@@ -1535,17 +1554,17 @@ private class TranscodeSession(
             if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
                 f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
                 val level = if (outFps >= 60) {
-                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
+                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
                 } else {
-                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31
+                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
                 }
                 f.setInteger(MediaFormat.KEY_LEVEL, level)
             } else {
                 f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
                 val level = if (outFps >= 60) {
-                    MediaCodecInfo.CodecProfileLevel.AVCLevel32
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel42
                 } else {
-                    MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel41
                 }
                 f.setInteger(MediaFormat.KEY_LEVEL, level)
             }
