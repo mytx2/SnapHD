@@ -453,227 +453,190 @@ uniform int uHasPrev;
 uniform vec2 uInvOutSize;
 uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;     // 0 = SDR, 1 = HDR10 PQ, 2 = HLG
-uniform vec2 uTexelSize;
-uniform vec2 uOutTexelSize;
+uniform vec2 uTexelSize, uOutTexelSize, uUvMin, uUvMax;
 uniform float uDownRatio;
-uniform vec2 uUvMin;
-uniform vec2 uUvMax;
 
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA709  = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA2020 = vec3(0.2627, 0.6780, 0.0593);
 
-// BT.2020 -> BT.709 primaries (column-major)
-const mat3 BT2020_TO_709 = mat3(
-   1.6605, -0.1246, -0.0182,
-  -0.5876,  1.1329, -0.1006,
-  -0.0728, -0.0083,  1.1187);
+const float R_FINE = 1.5;
+const float R_WIDE = 4.0;
 
-float luma(vec3 c) { return dot(c, LUMA); }
+float luma(vec3 c) { return dot(c, LUMA709); }
 
-// Stage 0: transfer functions and HDR -> SDR
-vec3 linearToDisplay(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
-  return mix(hi, lo, step(c, vec3(0.0031308)));
+vec3 srgbEncode(vec3 l) {
+  l = clamp(l, 0.0, 1.0);
+  vec3 lo = l * 12.92;
+  vec3 hi = 1.055 * pow(max(l, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), l));
 }
 
-vec3 pqToLinear(vec3 e) {
+vec3 pqEotf(vec3 e) {
   const float m1 = 0.1593017578125;
   const float m2 = 78.84375;
   const float c1 = 0.8359375;
   const float c2 = 18.8515625;
   const float c3 = 18.6875;
-  vec3 p = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
-  vec3 num = max(p - vec3(c1), vec3(0.0));
-  vec3 den = max(vec3(c2) - c3 * p, vec3(1e-5));
+  vec3 p   = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
+  vec3 num = max(p - c1, vec3(0.0));
+  vec3 den = max(c2 - c3 * p, vec3(1e-5));
   return pow(num / den, vec3(1.0 / m1));
 }
 
-vec3 hlgToScene(vec3 e) {
+vec3 hlgInvOetf(vec3 e) {
   const float a = 0.17883277;
   const float b = 0.28466892;
   const float c = 0.55991073;
-  e = max(e, vec3(0.0));
+  e = clamp(e, 0.0, 1.0);
   vec3 lo = e * e / 3.0;
-  vec3 hi = (exp((e - vec3(c)) / a) + vec3(b)) / 12.0;
-  return mix(hi, lo, step(e, vec3(0.5)));
+  vec3 hi = (exp((e - c) / a) + b) / 12.0;
+  return mix(lo, hi, step(vec3(0.5), e));
 }
 
-vec3 hdrToSdr(vec3 v) {
-  if (uHdrType <= 0) return v;
+vec3 hdrToSdr(vec3 e) {
   vec3 lin;
   if (uHdrType == 1) {
-    lin = pqToLinear(v) * (10000.0 / 203.0);
+    lin = pqEotf(e) * (10000.0 / 203.0);
   } else {
-    vec3 s = hlgToScene(v);
-    float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
-    lin = s * pow(max(ys, 1e-4), 0.2) * (1000.0 / 203.0);
+    vec3 scene = hlgInvOetf(e);
+    float ys = max(dot(scene, LUMA2020), 1e-6);
+    lin = scene * pow(ys, 0.2) * (1000.0 / 203.0);
   }
-  lin = max(BT2020_TO_709 * lin, vec3(0.0));
-  float m = max(max(lin.r, lin.g), lin.b);
-  const float knee = 0.90;
+  mat3 m2020to709 = mat3(
+     1.6605, -0.1246, -0.0182,
+    -0.5876,  1.1329, -0.1006,
+    -0.0728, -0.0083,  1.1187);
+  lin = max(m2020to709 * lin, vec3(0.0));
+  float m    = max(max(lin.r, lin.g), lin.b);
+  float knee = 0.6;
+  float mt   = m;
   if (m > knee) {
-    float s = (m - knee) / (1.0 - knee);
-    float mapped = knee + (1.0 - knee) * s / (1.0 + s);
-    lin *= mapped / m;
+    mt = knee + (1.0 - knee) * (1.0 - exp(-(m - knee) / (1.0 - knee)));
   }
-  return linearToDisplay(lin);
+  lin *= mt / max(m, 1e-5);
+  return srgbEncode(lin);
 }
 
-// Stage 1: clean downsample (4K -> 1080p)
-vec3 sampleExt(vec2 uv) {
-  return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
-}
-
-vec3 fetchCenter(vec2 uv) {
-  uv = clamp(uv, uUvMin, uUvMax);
-  vec3 c;
-  if (uDownRatio > 1.25) {
-    vec2 o = uTexelSize * uDownRatio * 0.35;
-    c = sampleExt(uv + vec2(-o.x, -o.y))
-      + sampleExt(uv + vec2( o.x, -o.y))
-      + sampleExt(uv + vec2(-o.x,  o.y))
-      + sampleExt(uv + vec2( o.x,  o.y));
-    c *= 0.25;
-    if (uDownRatio > 2.5) {
-      vec2 o2 = uTexelSize * uDownRatio * 0.5;
-      vec3 e = sampleExt(uv + vec2(-o2.x, 0.0))
-             + sampleExt(uv + vec2( o2.x, 0.0))
-             + sampleExt(uv + vec2(0.0, -o2.y))
-             + sampleExt(uv + vec2(0.0,  o2.y));
-      c = mix(c, e * 0.25, 0.4);
-    }
-  } else {
-    c = sampleExt(uv);
+vec3 fetchSrc(vec2 uv) {
+  vec2 lo = uUvMin + 0.5 * uTexelSize;
+  vec2 hi = uUvMax - 0.5 * uTexelSize;
+  vec3 c = texture2D(sTexture, clamp(uv, lo, hi)).rgb;
+  if (uHdrType != 0) {
+    c = hdrToSdr(c);
   }
-  return hdrToSdr(c);
+  return clamp(c, 0.0, 1.0);
 }
 
-vec3 fetchLow(vec2 uv) {
-  return hdrToSdr(sampleExt(uv));
-}
-
-// Stage 5: skin tone mask (YCbCr box, soft edges)
-float skinMask(vec3 c) {
-  float y  = luma(c);
-  float cb = 0.5 - 0.1687 * c.r - 0.3313 * c.g + 0.5 * c.b;
-  float cr = 0.5 + 0.5 * c.r - 0.4187 * c.g - 0.0813 * c.b;
-  float mCb = smoothstep(0.28, 0.31, cb) * (1.0 - smoothstep(0.47, 0.50, cb));
-  float mCr = smoothstep(0.50, 0.53, cr) * (1.0 - smoothstep(0.67, 0.70, cr));
-  float ord = smoothstep(0.0, 0.03, c.r - c.g) * smoothstep(-0.01, 0.02, c.g - c.b);
-  float lum = smoothstep(0.08, 0.20, y) * (1.0 - smoothstep(0.92, 1.0, y));
-  return mCb * mCr * ord * lum;
-}
-
-// Stage 7: cinematic contrast (identity at both ends, no clipping)
-float contrastDelta(float x, float amt) {
-  float t = clamp((x - 0.08) / 0.84, 0.0, 1.0);
-  float s = t * t * (3.0 - 2.0 * t);
-  float d = s - t;
-  d = (d < 0.0) ? d * 0.5 : d;
-  return amt * 0.84 * d;
+// Midtone-only brightness, mild S-curve, pure white shoulder (no black lift)
+float toneCurve(float y, float kLift, float cAmt) {
+  y = clamp(y, 0.0, 1.0);
+  y += kLift * 4.0 * y * (1.0 - y);
+  float w = smoothstep(0.08, 0.35, y) * (1.0 - smoothstep(0.75, 0.97, y));
+  y += cAmt * (y - 0.5) * w;
+  float wl = smoothstep(0.84, 0.98, y);
+  y += (1.0 - y) * wl * 0.55;
+  return clamp(y, 0.0, 1.0);
 }
 
 void main() {
-  vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
+  vec2 uv = vTextureCoord;
+  vec2 ot = uOutTexelSize;
   bool vivid = (uColorMode == 1);
 
-  float casSharp  = vivid ? 0.68 : 0.50;
-  float clarity   = vivid ? 0.42 : 0.30;
-  float tMax      = vivid ? 0.35 : 0.30;
-  float vib       = vivid ? 0.28 : 0.10;
-  float satBase   = vivid ? 1.07 : 1.02;
-  float contrastA = vivid ? 0.26 : 0.18;
-
-  // Stage 1/2: center + cross neighborhood at output texel spacing
-  vec2 ox = vec2(uOutTexelSize.x, 0.0);
-  vec2 oy = vec2(0.0, uOutTexelSize.y);
-  vec3 c  = fetchCenter(uv);
-  vec3 nL = fetchCenter(uv - ox);
-  vec3 nR = fetchCenter(uv + ox);
-  vec3 nU = fetchCenter(uv - oy);
-  vec3 nD = fetchCenter(uv + oy);
-
-  vec3 mn = min(min(min(nL, nR), min(nU, nD)), c);
-  vec3 mx = max(max(max(nL, nR), max(nU, nD)), c);
-
-  // Stage 3: motion-gated temporal denoise (neighborhood-clamped history)
-  float tw = 0.0;
-  vec3 base = c;
-  if (uHasPrev > 0) {
-    vec2 puv = gl_FragCoord.xy * uInvOutSize;
-    vec2 px = vec2(uInvOutSize.x, 0.0);
-    vec2 py = vec2(0.0, uInvOutSize.y);
-    vec3 p = texture2D(sPrevTex, puv).rgb;
-    vec3 pBlur = (p
-      + texture2D(sPrevTex, puv - px).rgb
-      + texture2D(sPrevTex, puv + px).rgb
-      + texture2D(sPrevTex, puv - py).rgb
-      + texture2D(sPrevTex, puv + py).rgb) * 0.2;
-    vec3 cBlur = (c + nL + nR + nU + nD) * 0.2;
-
-    float dBlur = abs(luma(cBlur) - luma(pBlur));
-    vec3  dc    = abs(c - p);
-    float dPix  = max(max(dc.r, dc.g), dc.b);
-    float motion = max(dBlur * 1.6, dPix * 0.6);
-
-    tw = tMax * (1.0 - smoothstep(0.02, 0.07, motion));
-    vec3 pc = clamp(p, mn - 0.012, mx + 0.012);
-    base = mix(c, pc, tw);
+  vec3 c0;
+  if (uDownRatio > 1.2) {
+    vec2 o = uTexelSize * clamp(uDownRatio * 0.25, 0.5, 1.0);
+    c0 = 0.25 * (fetchSrc(uv + vec2( o.x,  o.y)) +
+                 fetchSrc(uv + vec2(-o.x,  o.y)) +
+                 fetchSrc(uv + vec2( o.x, -o.y)) +
+                 fetchSrc(uv + vec2(-o.x, -o.y)));
+  } else {
+    c0 = fetchSrc(uv);
   }
 
-  float skin = skinMask(base);
+  vec2 d1 = ot * R_FINE;
+  vec2 dg = d1 * 0.8;
+  float y0  = luma(c0);
+  float yN  = luma(fetchSrc(uv + vec2(0.0, -d1.y)));
+  float yS  = luma(fetchSrc(uv + vec2(0.0,  d1.y)));
+  float yW  = luma(fetchSrc(uv + vec2(-d1.x, 0.0)));
+  float yE  = luma(fetchSrc(uv + vec2( d1.x, 0.0)));
+  float yNW = luma(fetchSrc(uv + vec2(-dg.x, -dg.y)));
+  float yNE = luma(fetchSrc(uv + vec2( dg.x, -dg.y)));
+  float ySW = luma(fetchSrc(uv + vec2(-dg.x,  dg.y)));
+  float ySE = luma(fetchSrc(uv + vec2( dg.x,  dg.y)));
 
-  // Stage 4a: fine band - CAS style adaptive sharpen with anti-ringing clamp
-  vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-  float peak = -1.0 / mix(8.0, 5.0, casSharp);
-  vec3 w = amp * peak;
-  vec3 cas = ((nL + nR + nU + nD) * w + c) / (1.0 + 4.0 * w);
-  cas = clamp(cas, mn - 0.010, mx + 0.010);
-  vec3 fine = cas - c;
-  fine *= smoothstep(0.002, 0.012, abs(luma(fine)));
-  fine *= (1.0 - 0.35 * skin);
+  float blurY = 0.25 * y0 + 0.125 * (yN + yS + yW + yE) + 0.0625 * (yNW + yNE + ySW + ySE);
 
-  // Stage 4b: wide band - clarity from a broad luma blur, soft-limited
-  float Lc = luma(c);
-  float Lc5 = luma((c + nL + nR + nU + nD) * 0.2);
-  vec2 r1 = uOutTexelSize * 3.0;
-  vec2 r2 = uOutTexelSize * 2.2;
-  float lowSum =
-      luma(fetchLow(uv + vec2( r1.x, 0.0))) + luma(fetchLow(uv + vec2(-r1.x, 0.0)))
-    + luma(fetchLow(uv + vec2(0.0,  r1.y))) + luma(fetchLow(uv + vec2(0.0, -r1.y)))
-    + luma(fetchLow(uv + vec2( r2.x,  r2.y))) + luma(fetchLow(uv + vec2(-r2.x,  r2.y)))
-    + luma(fetchLow(uv + vec2( r2.x, -r2.y))) + luma(fetchLow(uv + vec2(-r2.x, -r2.y)));
-  float low = 0.25 * Lc5 + 0.75 * (lowSum * 0.125);
-  float d = Lc - low;
-  const float lim = 0.10;
-  d = d * lim / (lim + abs(d));
-  float midW = smoothstep(0.05, 0.30, Lc) * (1.0 - smoothstep(0.75, 0.97, Lc));
-  float clar = d * clarity * midW * (1.0 - 0.6 * skin);
+  float yMin = min(min(min(yN, yS), min(yW, yE)), min(min(yNW, yNE), min(ySW, ySE)));
+  float yMax = max(max(max(yN, yS), max(yW, yE)), max(max(yNW, yNE), max(ySW, ySE)));
+  yMin = min(yMin, y0);
+  yMax = max(yMax, y0);
 
-  // Stage 4c: keep total sharpening constant when history carries detail
-  float keep = 1.0 - tw;
-  vec3 res = base + (fine + vec3(clar)) * keep;
+  vec2 d2 = ot * R_WIDE;
+  float wAvg = 0.25 * (luma(fetchSrc(uv + vec2(0.0, -d2.y))) +
+                       luma(fetchSrc(uv + vec2(0.0,  d2.y))) +
+                       luma(fetchSrc(uv + vec2(-d2.x, 0.0))) +
+                       luma(fetchSrc(uv + vec2( d2.x, 0.0))));
 
-  // Stage 6: vibrance + saturation with skin and highlight protection
-  float Y = luma(res);
-  float mxc = max(max(res.r, res.g), res.b);
-  float mnc = min(min(res.r, res.g), res.b);
-  float sat = (mxc - mnc) / max(mxc, 1e-3);
-  float gain = 1.0 + vib * (1.0 - sat) * (1.0 - 0.85 * skin)
-                   + (satBase - 1.0) * (1.0 - 0.6 * skin);
-  gain = 1.0 + (gain - 1.0) * (1.0 - 0.7 * smoothstep(0.85, 1.0, Y));
-  res = mix(vec3(Y), res, gain);
+  float d    = y0 - blurY;
+  float absd = abs(d);
+  float core = smoothstep(0.004, 0.022, absd);
+  float lumW = mix(0.30, 1.0, smoothstep(0.03, 0.22, y0)) *
+               (1.0 - 0.30 * smoothstep(0.86, 1.0, y0));
+  float edgeComp = 1.0 - 0.5 * smoothstep(0.10, 0.35, absd);
+  float amt = (vivid ? 0.80 : 0.58) * 1.10;
+  float ds = d * amt * core * lumW * edgeComp;
+  float room = 0.015;
+  float ySharp = clamp(y0 + ds, yMin - room, yMax + room);
+  float dSharp = ySharp - y0;
 
-  // Stage 7: cinematic S-curve applied as a luma delta
-  float Y2 = clamp(luma(res), 0.0, 1.0);
-  res += vec3(contrastDelta(Y2, contrastA));
+  float L = blurY - wAvg;
+  float depthAmt = vivid ? 0.55 : 0.38;
+  float midW = smoothstep(0.06, 0.30, y0) * (1.0 - smoothstep(0.80, 0.98, y0));
+  float dDepth = clamp(L * depthAmt * midW, -0.035, 0.035);
 
-  // Stage 8: tiny static dither against banding, then hard clamp
-  float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  res += (h - 0.5) * (0.8 / 255.0);
+  float kLift = vivid ? 0.042 : 0.030;
+  float cAmt  = vivid ? 0.13  : 0.09;
+  float yIn  = y0 + dSharp + dDepth;
+  float yTone = toneCurve(yIn, kLift, cAmt);
+  vec3 c = clamp(c0 + vec3(yTone - y0), 0.0, 1.0);
 
-  gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
+  float Y  = luma(c);
+  float mx = max(max(c.r, c.g), c.b);
+  float mn = min(min(c.r, c.g), c.b);
+  float sat = (mx - mn) / max(mx, 1e-3);
+  float t = (c.g - c.b) / max(c.r - c.b, 0.02);
+  float skin = step(c.g, c.r) * step(c.b, c.g) *
+               smoothstep(0.20, 0.40, t) * (1.0 - smoothstep(0.70, 0.92, t));
+  float vib   = vivid ? 0.28 : 0.07;
+  float sBase = vivid ? 1.07 : 1.00;
+  float s = sBase + vib * (1.0 - sat) * (1.0 - 0.55 * skin);
+  s = mix(1.0, s, smoothstep(0.02, 0.12, Y));
+  c = vec3(Y) + (c - vec3(Y)) * s;
+  c = clamp(c, 0.0, 1.0);
+
+  Y  = luma(c);
+  float chroma = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+  float whiteMask = smoothstep(0.86, 0.97, Y) * (1.0 - smoothstep(0.04, 0.14, chroma));
+  c = mix(c, vec3(Y), whiteMask * 0.70);
+  float blackMask = (1.0 - smoothstep(0.02, 0.10, Y)) * (1.0 - smoothstep(0.02, 0.08, chroma));
+  c = mix(c, vec3(Y), blackMask * 0.50);
+  vec3 outC = clamp(c, 0.0, 1.0);
+
+  if (uHasPrev == 1) {
+    vec3 p = texture2D(sPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
+    vec3 df = abs(outC - p);
+    float diff = max(max(df.r, df.g), df.b);
+    float w = 0.28 * (1.0 - smoothstep(0.012, 0.055, diff));
+    w *= 1.0 - 0.5 * smoothstep(0.03, 0.12, absd);
+    outC = mix(outC, p, w);
+  }
+
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  outC += (ign - 0.5) * (0.8 / 255.0);
+
+  gl_FragColor = vec4(clamp(outC, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
 
