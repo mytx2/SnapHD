@@ -459,6 +459,13 @@ uniform float uDownRatio;
 uniform vec2 uUvMin;
 uniform vec2 uUvMax;
 
+const float OVERSHOOT = 0.005;
+const float T_MAX     = 0.08;
+const float K_FINE    = 0.55;
+const float K_RCAS    = 0.60;
+const float K_CLARITY = 0.45;
+const float BILAT_K   = 250.0;
+
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 // BT.2020 -> BT.709 primaries (column-major)
@@ -541,183 +548,196 @@ vec3 fetchCenter(vec2 uv) {
   return hdrToSdr(c);
 }
 
-vec3 fetchFast(vec2 uv) {
-  return hdrToSdr(sampleExt(uv));
+vec3 tapFast(vec2 k) {
+  return hdrToSdr(sampleExt(vTextureCoord + k * uOutTexelSize));
 }
 
-// AMD CAS scalar delta
-float casDelta(float e, float sumCross, float mn, float mx, float sharp) {
-  float amp  = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
-  float w    = -amp / mix(8.0, 5.0, sharp);
-  float rcpW = 1.0 / (1.0 + 4.0 * w);
-  return (sumCross - 4.0 * e) * w * rcpW;
+float bw(vec3 a, vec3 b, float ws) {
+  vec3 d = a - b;
+  return ws * exp(-dot(d, d) * BILAT_K);
+}
+
+float min4(float a, float b, float c, float d) {
+  return min(min(a, b), min(c, d));
+}
+
+float max4(float a, float b, float c, float d) {
+  return max(max(a, b), max(c, d));
+}
+
+float casLuma(float c, float n, float s, float e, float w,
+              float mn, float mx, float sharp) {
+  float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
+  float wgt = amp * (-1.0 / mix(8.0, 5.0, sharp));
+  return (c + wgt * (n + s + e + w)) / (1.0 + 4.0 * wgt);
+}
+
+float rcasLuma(float e, float b, float d, float f, float h, float sharp) {
+  float mn4 = min4(b, d, f, h);
+  float mx4 = max4(b, d, f, h);
+  float hitMin = mn4 / max(4.0 * mx4, 0.001);
+  float hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -0.001);
+  float lobe = max(-hitMin, hitMax);
+  lobe = max(-0.1875, min(lobe, 0.0)) * sharp;
+  return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+}
+
+// Clean neutral highlights, rich warm textures, deep blacks, clip-safe vibrance.
+vec3 vividGrade(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+
+  // S-curve anchored at 0 and 1: deeper shadows, zero lift.
+  vec3 s = c * c * (3.0 - 2.0 * c);
+  c = mix(c, s, 0.16);
+
+  float y = luma(c);
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float chroma = mx - mn;
+
+  // Near-neutral bright surfaces: remove muddy yellow/green cast.
+  float hiMask = smoothstep(0.60, 0.88, y);
+  float nearNeutral = 1.0 - smoothstep(0.035, 0.13, chroma);
+  c = mix(c, vec3(y), hiMask * nearNeutral * 0.70);
+
+  // Re-measure after neutralization.
+  y = luma(c);
+  mx = max(c.r, max(c.g, c.b));
+  mn = min(c.r, min(c.g, c.b));
+  chroma = mx - mn;
+
+  // Warm hue (r >= g >= b): wood, coffee, food, skin.
+  float warm = step(c.g, c.r) * step(c.b, c.g);
+  float warmMask = warm * smoothstep(0.10, 0.28, chroma)
+                 * (1.0 - smoothstep(0.55, 0.85, y));
+  float skin = warm * smoothstep(0.08, 0.20, chroma)
+             * (1.0 - smoothstep(0.45, 0.65, chroma)) * step(0.35, y);
+
+  float vib = 0.16 * (1.0 - smoothstep(0.15, 0.55, chroma)) * (1.0 - 0.5 * skin);
+  float sat = 1.0 + vib + 0.14 * warmMask * (1.0 - 0.5 * skin);
+
+  // Clip guard: prevent neon channel clipping.
+  vec3 dv = c - vec3(y);
+  vec3 lim = vec3(1.0e4);
+  if (dv.r > 1e-5) lim.r = (1.0 - y) / dv.r; else if (dv.r < -1e-5) lim.r = -y / dv.r;
+  if (dv.g > 1e-5) lim.g = (1.0 - y) / dv.g; else if (dv.g < -1e-5) lim.g = -y / dv.g;
+  if (dv.b > 1e-5) lim.b = (1.0 - y) / dv.b; else if (dv.b < -1e-5) lim.b = -y / dv.b;
+  sat = max(1.0, min(sat, min(lim.r, min(lim.g, lim.b))));
+
+  c = vec3(y) + dv * sat;
+  return clamp(c, 0.0, 1.0);
 }
 
 void main() {
   vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
-  bool vivid = (uColorMode == 1);
+  vec3 c0 = fetchCenter(uv);
 
-  float casSharp   = vivid ? 0.52 : 0.35;
-  float rcasSharp  = vivid ? 0.60 : 0.30;
-  float coarseGain = vivid ? 0.85 : 0.45;
-  float denoiseAmt = vivid ? 0.65 : 0.35;
-  float tMax       = vivid ? 0.08 : 0.10;
-  float clarityAmt = vivid ? 0.34 : 0.18;
-  float gleamPos   = vivid ? 0.45 : 0.15;
-  float gleamLift  = vivid ? 0.012 : 0.0;
-  float sCurveAmt  = vivid ? 0.14 : 0.08;
-  float vibAmt     = vivid ? 0.26 : 0.08;
+  // 3x3 ring at 1.0 output texel.
+  vec3 cN  = fetchCenter(uv + vec2( 0.0, -1.0) * uOutTexelSize);
+  vec3 cS  = fetchCenter(uv + vec2( 0.0,  1.0) * uOutTexelSize);
+  vec3 cE  = fetchCenter(uv + vec2( 1.0,  0.0) * uOutTexelSize);
+  vec3 cW  = fetchCenter(uv + vec2(-1.0,  0.0) * uOutTexelSize);
+  vec3 cNW = fetchCenter(uv + vec2(-1.0, -1.0) * uOutTexelSize);
+  vec3 cNE = fetchCenter(uv + vec2( 1.0, -1.0) * uOutTexelSize);
+  vec3 cSW = fetchCenter(uv + vec2(-1.0,  1.0) * uOutTexelSize);
+  vec3 cSE = fetchCenter(uv + vec2( 1.0,  1.0) * uOutTexelSize);
 
-  const float OVERSHOOT   = 0.004;
-  const float GATE_LO     = 0.020;
-  const float GATE_HI     = 0.070;
-  const float FLAT_LO     = 0.018;
-  const float FLAT_HI     = 0.060;
-  const float BIL_K       = 247.0;
-  const float T_MOTION_LO = 0.012;
-  const float T_MOTION_HI = 0.045;
-  const float SKIN_PROT   = 0.80;
-  const float WARM_PROT   = 0.35;
-  const vec2  SKIN_C      = vec2(-0.080, 0.105);
-  const vec2  SKIN_R      = vec2( 0.070, 0.080);
+  float y0  = luma(c0);
+  float yN  = luma(cN);
+  float yS  = luma(cS);
+  float yE  = luma(cE);
+  float yW  = luma(cW);
+  float yNW = luma(cNW);
+  float yNE = luma(cNE);
+  float ySW = luma(cSW);
+  float ySE = luma(cSE);
 
-  vec2 px = uOutTexelSize;
+  float lmn = min(y0, min(min4(yN, yS, yE, yW), min4(yNW, yNE, ySW, ySE)));
+  float lmx = max(y0, max(max4(yN, yS, yE, yW), max4(yNW, yNE, ySW, ySE)));
+  float range = lmx - lmn;
 
-  // Center + 3x3 fine neighborhood (1.0 px output spacing)
-  vec3 cE  = fetchCenter(uv);
-  float lE = luma(cE);
+  // 1 = flat surface, 0 = edge or texture.
+  float flatM = 1.0 - smoothstep(0.02, 0.07, range);
 
-  vec3 cNW = fetchCenter(uv + vec2(-1.0, -1.0) * px);
-  vec3 cN  = fetchCenter(uv + vec2( 0.0, -1.0) * px);
-  vec3 cNE = fetchCenter(uv + vec2( 1.0, -1.0) * px);
-  vec3 cW  = fetchCenter(uv + vec2(-1.0,  0.0) * px);
-  vec3 cEa = fetchCenter(uv + vec2( 1.0,  0.0) * px);
-  vec3 cSW = fetchCenter(uv + vec2(-1.0,  1.0) * px);
-  vec3 cS  = fetchCenter(uv + vec2( 0.0,  1.0) * px);
-  vec3 cSE = fetchCenter(uv + vec2( 1.0,  1.0) * px);
-
-  float lNW = luma(cNW), lN = luma(cN), lNE = luma(cNE);
-  float lW  = luma(cW),                 lEa = luma(cEa);
-  float lSW = luma(cSW), lS = luma(cS), lSE = luma(cSE);
-
-  // Coarse 720p-band ring (1.85 px output spacing)
-  vec2 cp = px * 1.85;
-  vec2 cd = cp * 0.7071;
-  float rN  = luma(fetchFast(uv + vec2( 0.0, -cp.y)));
-  float rS  = luma(fetchFast(uv + vec2( 0.0,  cp.y)));
-  float rW  = luma(fetchFast(uv + vec2(-cp.x,  0.0)));
-  float rE  = luma(fetchFast(uv + vec2( cp.x,  0.0)));
-  float rNW = luma(fetchFast(uv + vec2(-cd.x, -cd.y)));
-  float rNE = luma(fetchFast(uv + vec2( cd.x, -cd.y)));
-  float rSW = luma(fetchFast(uv + vec2(-cd.x,  cd.y)));
-  float rSE = luma(fetchFast(uv + vec2( cd.x,  cd.y)));
-
-  // Wide diagonal taps (~3.7 px output spacing for clarity)
-  vec2 wp = px * 2.60;
-  float wNW = luma(fetchFast(uv + vec2(-wp.x, -wp.y)));
-  float wNE = luma(fetchFast(uv + vec2( wp.x, -wp.y)));
-  float wSW = luma(fetchFast(uv + vec2(-wp.x,  wp.y)));
-  float wSE = luma(fetchFast(uv + vec2( wp.x,  wp.y)));
-
-  // Local statistics
-  float mn3 = min(min(min(lNW, lN), min(lNE, lW)), min(min(lEa, lSW), min(lS, lSE)));
-  mn3 = min(mn3, lE);
-  float mx3 = max(max(max(lNW, lN), max(lNE, lW)), max(max(lEa, lSW), max(lS, lSE)));
-  mx3 = max(mx3, lE);
-
-  float mnR = min(min(min(rN, rS), min(rW, rE)), min(min(rNW, rNE), min(rSW, rSE)));
-  mnR = min(mnR, lE);
-  float mxR = max(max(max(rN, rS), max(rW, rE)), max(max(rNW, rNE), max(rSW, rSE)));
-  mxR = max(mxR, lE);
-
-  float lo = min(mn3, mnR);
-  float hi = max(mx3, mxR);
-  float gate  = smoothstep(GATE_LO, GATE_HI, hi - lo);
-  float flatW = 1.0 - smoothstep(FLAT_LO, FLAT_HI, mx3 - mn3);
-
-  // Stage 1: edge-aware bilateral denoise, gated to flat areas only
-  vec3  acc = cE;
-  float ws  = 1.0;
-  float d; float w;
-  d = lNW - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cNW * w; ws += w;
-  d = lN  - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cN  * w; ws += w;
-  d = lNE - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cNE * w; ws += w;
-  d = lW  - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cW  * w; ws += w;
-  d = lEa - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cEa * w; ws += w;
-  d = lSW - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cSW * w; ws += w;
-  d = lS  - lE; w = 0.75 * exp(-d * d * BIL_K); acc += cS  * w; ws += w;
-  d = lSE - lE; w = 0.50 * exp(-d * d * BIL_K); acc += cSE * w; ws += w;
-  vec3 base = mix(cE, acc / ws, denoiseAmt * flatW);
-
-  // Stage 2: ultra-low temporal blend (tMax <= 0.10, zero ghosting)
-  if (uHasPrev > 0) {
-    vec3  pv    = texture2D(sPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
-    vec3  ad    = abs(pv - base);
-    float dm    = max(ad.r, max(ad.g, ad.b));
-    float still = 1.0 - smoothstep(T_MOTION_LO, T_MOTION_HI, dm);
-    float tw    = min(tMax, tMax * still * (0.35 + 0.65 * flatW));
-    base = mix(base, pv, tw);
+  // NATURAL mode: light CAS only
+  if (uColorMode == 0) {
+    float cas = casLuma(y0, yN, yS, yE, yW, lmn, lmx, 0.35);
+    float d = clamp(cas - y0, -0.06, 0.06);
+    float yT = clamp(y0 + d, lmn - OVERSHOOT, lmx + OVERSHOOT);
+    gl_FragColor = vec4(clamp(c0 + vec3(yT - y0), 0.0, 1.0), 1.0);
+    return;
   }
-  float lB = luma(base);
 
-  // Stage 3: multi-scale sharpening (fine 1080p CAS + 720p-band RCAS)
-  float dFine   = casDelta(lE, lN + lW + lEa + lS, mn3, mx3, casSharp);
-  float dCoarse = casDelta(lE, rN + rS + rW + rE, mnR, mxR, rcasSharp) * coarseGain;
-  float dSharp  = (dFine + dCoarse) * gate;
+  // SNAPHD_VIVID mode:
+  // 1) Bilateral spatial denoise in flat regions only.
+  float wC = 1.5;
+  float wA = bw(c0, cN, 1.0) + bw(c0, cS, 1.0) + bw(c0, cE, 1.0) + bw(c0, cW, 1.0);
+  float wB = bw(c0, cNW, 0.7) + bw(c0, cNE, 0.7) + bw(c0, cSW, 0.7) + bw(c0, cSE, 0.7);
+  vec3 acc = c0 * wC
+    + cN  * bw(c0, cN, 1.0)  + cS  * bw(c0, cS, 1.0)
+    + cE  * bw(c0, cE, 1.0)  + cW  * bw(c0, cW, 1.0)
+    + cNW * bw(c0, cNW, 0.7) + cNE * bw(c0, cNE, 0.7)
+    + cSW * bw(c0, cSW, 0.7) + cSE * bw(c0, cSE, 0.7);
+  vec3 bilat = acc / (wC + wA + wB);
+  vec3 base = mix(c0, bilat, flatM);
+  float yB = luma(base);
 
-  // Stage 4: clarity and upper-midtone gleam
-  float lBlur  = (2.0 * lE + rN + rS + rW + rE + rNW + rNE + rSW + rSE
-                  + 1.5 * (wNW + wNE + wSW + wSE)) / 16.0;
-  float detail = lE - lBlur;
+  // 2) Fine band: AMD CAS at 1.0 texel.
+  float casY = casLuma(yB, yN, yS, yE, yW, min(lmn, yB), max(lmx, yB), 0.70);
+  float dFine = casY - yB;
 
-  float midMask   = smoothstep(0.10, 0.30, lE) * (1.0 - smoothstep(0.82, 0.97, lE));
-  float gleamMask = smoothstep(0.50, 0.62, lE) * (1.0 - smoothstep(0.82, 0.92, lE));
+  // 3) 720p-surviving band: FSR RCAS at 1.85 texel.
+  float yRN = luma(tapFast(vec2( 0.0, -1.85)));
+  float yRS = luma(tapFast(vec2( 0.0,  1.85)));
+  float yRE = luma(tapFast(vec2( 1.85,  0.0)));
+  float yRW = luma(tapFast(vec2(-1.85,  0.0)));
+  float rcasY = rcasLuma(yB, yRN, yRW, yRE, yRS, 0.55);
+  float dRcas = rcasY - yB;
 
-  float dClarity = detail * clarityAmt * midMask * gate;
-  float dGleam   = max(detail, 0.0) * gleamPos * gleamMask * gate;
+  // 4) Medium structural band: DoG 3D clarity at 3.5 texel.
+  float r = 3.5;
+  float rd = 3.5 * 0.70710678;
+  float yM0 = luma(tapFast(vec2( 0.0, -r)));
+  float yM1 = luma(tapFast(vec2( 0.0,  r)));
+  float yM2 = luma(tapFast(vec2( r,  0.0)));
+  float yM3 = luma(tapFast(vec2(-r,  0.0)));
+  float yM4 = luma(tapFast(vec2(-rd, -rd)));
+  float yM5 = luma(tapFast(vec2( rd, -rd)));
+  float yM6 = luma(tapFast(vec2(-rd,  rd)));
+  float yM7 = luma(tapFast(vec2( rd,  rd)));
+  float blur = (yB * 2.0 + yM0 + yM1 + yM2 + yM3 + yM4 + yM5 + yM6 + yM7) / 10.0;
+  float dog = yB - blur;
+  float midMask = smoothstep(0.08, 0.35, yB) * (1.0 - smoothstep(0.80, 0.98, yB));
 
-  // Stage 5: strict local min/max overshoot clamp (zero white halos)
-  float lDet    = clamp(lB + dSharp + dClarity + dGleam, lo - OVERSHOOT, hi + OVERSHOOT);
-  float dDetail = lDet - lB;
+  float gate = 1.0 - 0.75 * flatM;
+  float dTot = (dFine * K_FINE + dRcas * K_RCAS + dog * K_CLARITY * midMask) * gate;
+  dTot = clamp(dTot, -0.15, 0.15);
 
-  // Stage 6: S-curve (blacks stay deep, never lifted) + subtle gleam lift
-  float lT    = clamp(lDet, 0.0, 1.0);
-  float sc    = lT * lT * (3.0 - 2.0 * lT);
-  float dTone = (sc - lT) * sCurveAmt + gleamLift * gleamMask * gate;
+  // Halo guard: clamp to local neighborhood extrema.
+  float gmn = min(lmn, min(min4(yRN, yRS, yRE, yRW), min(min4(yM0, yM1, yM2, yM3), min4(yM4, yM5, yM6, yM7))));
+  float gmx = max(lmx, max(max4(yRN, yRS, yRE, yRW), max(max4(yM0, yM1, yM2, yM3), max4(yM4, yM5, yM6, yM7))));
+  float yOut = clamp(yB + dTot, gmn - OVERSHOOT, gmx + OVERSHOOT);
 
-  vec3 rgb = clamp(base + vec3(dDetail + dTone), 0.0, 1.0);
+  vec3 col = clamp(base + vec3(yOut - yB), 0.0, 1.0);
 
-  // Stage 7: luminance-adaptive vibrance + skin/warm protection + clip guard
-  float Y   = luma(rgb);
-  float mxc = max(rgb.r, max(rgb.g, rgb.b));
-  float mnc = min(rgb.r, min(rgb.g, rgb.b));
-  float chr = mxc - mnc;
+  // 5) Color: clean neutral whites, rich warm textures, deep blacks.
+  col = vividGrade(col);
 
-  vec2  cbcr = vec2((rgb.b - Y) / 1.8556, (rgb.r - Y) / 1.5748);
-  float sd   = length((cbcr - SKIN_C) / SKIN_R);
-  float skin = 1.0 - smoothstep(0.75, 1.35, sd);
-  float warm = 1.0 - smoothstep(1.40, 3.00, sd);
-  float prot = max(SKIN_PROT * skin, WARM_PROT * warm);
+  // 6) Ultra-low temporal blend: flat and static pixels only.
+  if (uHasPrev > 0) {
+    vec3 prev = texture2D(sPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
+    vec3 ad = abs(prev - col);
+    float dMax = max(ad.r, max(ad.g, ad.b));
+    float motion = smoothstep(0.012, 0.05, dMax);
+    float t = T_MAX * flatM * (1.0 - motion);
+    col = mix(col, prev, t);
+  }
 
-  float lumAd  = smoothstep(0.05, 0.28, Y) * (1.0 - 0.6 * smoothstep(0.85, 1.0, Y));
-  float lowSat = 1.0 - smoothstep(0.20, 0.70, chr);
-  float v = vibAmt * (0.35 + 0.65 * lowSat) * lumAd * (1.0 - prot);
-  float s = 1.0 + v;
-
-  vec3 dv  = rgb - vec3(Y);
-  vec3 lim = vec3(1.0e4);
-  if (dv.r > 1e-5) lim.r = (1.0 - Y) / dv.r; else if (dv.r < -1e-5) lim.r = -Y / dv.r;
-  if (dv.g > 1e-5) lim.g = (1.0 - Y) / dv.g; else if (dv.g < -1e-5) lim.g = -Y / dv.g;
-  if (dv.b > 1e-5) lim.b = (1.0 - Y) / dv.b; else if (dv.b < -1e-5) lim.b = -Y / dv.b;
-  s = max(1.0, min(s, min(lim.r, min(lim.g, lim.b))));
-
-  rgb = vec3(Y) + dv * s;
-
-  // Stage 8: tiny static dither against 8-bit banding
+  // 7) Tiny static dither against 8-bit HEVC banding.
   float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  rgb += (h - 0.5) * (0.8 / 255.0);
+  col += (h - 0.5) * (0.8 / 255.0);
 
-  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
 
@@ -1255,7 +1275,7 @@ private class TranscodeSession(
     private var outWidth = 1080
     private var outHeight = 1920
     private var outFps = 60
-    private var bitRate = 12_500_000
+    private var bitRate = 16_000_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1446,7 +1466,7 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
-        bitRate = if (outFps == 60) 12_500_000 else 8_500_000
+        bitRate = if (outFps == 60) 16_000_000 else 11_000_000
     }
 
     private fun prepareAudio() {
