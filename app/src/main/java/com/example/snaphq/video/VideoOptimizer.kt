@@ -1168,7 +1168,7 @@ private class TranscodeSession(
     private var outWidth = 544
     private var outHeight = 960
     private var outFps = 60
-    private var bitRate = 2_450_000
+    private var bitRate = 6_500_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1345,7 +1345,7 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
-        bitRate = if (outFps == 60) 2_450_000 else 1_800_000
+        bitRate = if (outFps == 60) 6_500_000 else 4_500_000
     }
 
     private fun prepareAudio() {
