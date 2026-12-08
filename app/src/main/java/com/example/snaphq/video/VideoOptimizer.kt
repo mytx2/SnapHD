@@ -451,7 +451,8 @@ uniform samplerExternalOES sTexture;
 uniform int uColorMode;      // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;        // 0 = SDR (or HW tone-mapped), 1 = HDR10 (PQ), 2 = HLG
 uniform vec2 uTexelSize;     // (1/codedW, 1/codedH) in texture space
-uniform vec2 uOutTexelSize;  // output pixel size in texture space (uniform scale, rotation-safe)
+uniform vec2 uOutTexelSize;  // output pixel size in texture space (rotation-safe)
+uniform float uDownRatio;    // max(coded/out) ratio for area-averaging tap spacing
 uniform vec2 uUvMin;
 uniform vec2 uUvMax;
 
@@ -468,10 +469,10 @@ const float TM_KNEE        = 0.80;
 const float HLG_PEAK_NITS  = 1000.0;
 const float HLG_OOTF_GAMMA = 1.2;
 
-const float SH_AMOUNT_V  = 0.55;
-const float SH_AMOUNT_N  = 0.32;
+const float SH_AMOUNT_V  = 0.60;
+const float SH_AMOUNT_N  = 0.35;
 const float SH_RADIUS    = 1.00;
-const float SH_LIMIT     = 0.06;
+const float SH_LIMIT     = 0.065;
 const float SH_NEG_K     = 0.75;
 const float SH_MARGIN    = 0.015;
 const float MICRO_GAIN   = 0.12;
@@ -551,13 +552,15 @@ vec3 fetchSdr(vec2 uv) {
     return (uHdrType > 0) ? hdrToSdr(raw, uHdrType) : raw;
 }
 
+float lumaLite(vec2 uv) {
+    return lumaOf(fetchSdr(uv));
+}
+
 vec3 fetchCenter(vec2 uv) {
-    float ratio = min(uOutTexelSize.x, uOutTexelSize.y) / max(min(uTexelSize.x, uTexelSize.y), 1e-6);
-    if (ratio < 1.25) {
+    if (uDownRatio < 1.25) {
         return fetchSdr(uv);
     }
-    // Scales cleanly from 2:1 (0.5 texel) up to 4:1 (1.0 texel -> 4x4 texel average via 4 bilinear taps)
-    vec2 h = uTexelSize * clamp(ratio * 0.25, 0.5, 1.0);
+    vec2 h = uTexelSize * clamp(uDownRatio * 0.25, 0.5, 1.0);
     vec3 s = fetchSdr(uv + vec2(-h.x, -h.y));
     s += fetchSdr(uv + vec2( h.x, -h.y));
     s += fetchSdr(uv + vec2(-h.x,  h.y));
@@ -571,11 +574,12 @@ void main() {
 
     vec3 center = fetchCenter(uv);
     vec2 o = uOutTexelSize * SH_RADIUS;
-    vec3 cL = fetchCenter(uv - vec2(o.x, 0.0));
-    vec3 cR = fetchCenter(uv + vec2(o.x, 0.0));
-    vec3 cD = fetchCenter(uv - vec2(0.0, o.y));
-    vec3 cU = fetchCenter(uv + vec2(0.0, o.y));
-    vec3 blur = (cL + cR + cD + cU) * 0.25;
+
+    vec3 cL = fetchCenter(uv + vec2(-o.x,  0.0));
+    vec3 cR = fetchCenter(uv + vec2( o.x,  0.0));
+    vec3 cU = fetchCenter(uv + vec2( 0.0,  o.y));
+    vec3 cD = fetchCenter(uv + vec2( 0.0, -o.y));
+    vec3 blur = (cL + cR + cU + cD) * 0.25;
 
     float localDiff = max(max(abs(center.r - blur.r), abs(center.g - blur.g)), abs(center.b - blur.b));
     float blurLuma = lumaOf(blur);
@@ -585,36 +589,40 @@ void main() {
 
     float sk = skinMask(blur);
 
-    float yC = lumaOf(cleanCenter);
-    float yL = lumaOf(cL);
-    float yR = lumaOf(cR);
-    float yD = lumaOf(cD);
-    float yU = lumaOf(cU);
+    float c  = lumaOf(cleanCenter);
+    float l  = lumaOf(cL);
+    float r  = lumaOf(cR);
+    float u  = lumaOf(cU);
+    float d  = lumaOf(cD);
+    float ul = lumaLite(uv + vec2(-o.x,  o.y));
+    float ur = lumaLite(uv + vec2( o.x,  o.y));
+    float dl = lumaLite(uv + vec2(-o.x, -o.y));
+    float dr = lumaLite(uv + vec2( o.x, -o.y));
 
-    float yBlur = yC * 0.36 + (yL + yR + yD + yU) * 0.16;
-    float high = yC - yBlur;
+    float B = c * 0.36 + (l + r + u + d) * 0.16;
+    float h = c - B;
 
-    float mn = min(min(min(yL, yR), min(yD, yU)), yC);
-    float mx = max(max(max(yL, yR), max(yD, yU)), yC);
-    float range = mx - mn;
+    float mn = min(min(min(l, r), min(u, d)), min(min(ul, ur), min(dl, dr)));
+    float mx = max(max(max(l, r), max(u, d)), max(max(ul, ur), max(dl, dr)));
+    mn = min(mn, c);
+    mx = max(mx, c);
+    float rng = mx - mn;
 
-    float gate = smoothstep(0.010, 0.040, range);
-    gate *= 1.0 - 0.5 * smoothstep(0.30, 0.70, range);
-
-    float wShadow = smoothstep(0.05, 0.28, yC);
-    float wHigh = 1.0 - 0.5 * smoothstep(0.82, 0.98, yC);
-    float t = 2.0 * yC - 1.0;
+    float gate = smoothstep(0.010, 0.040, rng);
+    gate *= 1.0 - 0.5 * smoothstep(0.30, 0.70, rng);
+    float wS = smoothstep(0.05, 0.28, c);
+    float wH = 1.0 - 0.5 * smoothstep(0.82, 0.98, c);
+    float t  = 2.0 * c - 1.0;
     float micro = vivid ? (1.0 + MICRO_GAIN * (1.0 - t * t)) : 1.0;
 
     float sharpAmt = (vivid ? SH_AMOUNT_V : SH_AMOUNT_N) * (1.0 - 0.30 * sk);
-    float d = high * sharpAmt * micro * gate * wShadow * wHigh;
-    d = d / (1.0 + abs(d) * (1.0 / SH_LIMIT));
-    d = (d < 0.0) ? d * SH_NEG_K : d;
+    float dd = h * sharpAmt * micro * gate * wS * wH;
+    if (dd < 0.0) dd *= SH_NEG_K;
 
-    float yNew = clamp(yC + d, mn - SH_MARGIN, mx + SH_MARGIN);
-    d = yNew - yC;
+    dd = dd / (1.0 + abs(dd) / SH_LIMIT);
+    dd = clamp(c + dd, mn - SH_MARGIN, mx + SH_MARGIN) - c;
 
-    vec3 sharpened = clamp(cleanCenter + vec3(d), 0.0, 1.0);
+    vec3 sharpened = clamp(cleanCenter + vec3(dd), 0.0, 1.0);
 
     vec3 outColor = sharpened;
     if (vivid) {
@@ -1160,7 +1168,7 @@ private class TranscodeSession(
     private var outWidth = 544
     private var outHeight = 960
     private var outFps = 60
-    private var bitRate = 5_000_000
+    private var bitRate = 2_450_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1206,6 +1214,7 @@ private class TranscodeSession(
     private var uHdrTypeLoc = 0
     private var uTexelSizeLoc = 0
     private var uOutTexelSizeLoc = 0
+    private var uDownRatioLoc = 0
     private var uUvMinLoc = 0
     private var uUvMaxLoc = 0
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
@@ -1336,7 +1345,7 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
-        bitRate = if (outFps == 60) 5_000_000 else 3_500_000
+        bitRate = if (outFps == 60) 2_450_000 else 1_800_000
     }
 
     private fun prepareAudio() {
@@ -1477,9 +1486,9 @@ private class TranscodeSession(
             )
             f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
             val level = if (outFps >= 60) {
-                MediaCodecInfo.CodecProfileLevel.AVCLevel42
+                MediaCodecInfo.CodecProfileLevel.AVCLevel32
             } else {
-                MediaCodecInfo.CodecProfileLevel.AVCLevel41
+                MediaCodecInfo.CodecProfileLevel.AVCLevel31
             }
             f.setInteger(MediaFormat.KEY_LEVEL, level)
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
@@ -1620,6 +1629,7 @@ private class TranscodeSession(
         uHdrTypeLoc = GLES20.glGetUniformLocation(colorProgram, "uHdrType")
         uTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uTexelSize")
         uOutTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uOutTexelSize")
+        uDownRatioLoc = GLES20.glGetUniformLocation(colorProgram, "uDownRatio")
         uUvMinLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMin")
         uUvMaxLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMax")
 
@@ -1676,6 +1686,7 @@ private class TranscodeSession(
             maxOf(outWidth, outHeight).coerceAtLeast(1).toFloat()).coerceAtLeast(1f)
         GLES20.glUniform2f(uTexelSizeLoc, texelX, texelY)
         GLES20.glUniform2f(uOutTexelSizeLoc, texelX * outStep, texelY * outStep)
+        GLES20.glUniform1f(uDownRatioLoc, outStep)
         GLES20.glUniform2f(uUvMinLoc, uvMinX, uvMinY)
         GLES20.glUniform2f(uUvMaxLoc, uvMaxX, uvMaxY)
 
