@@ -26,6 +26,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import com.example.snaphq.video.ColorPreset
 import com.example.snaphq.video.OptimizeOptions
+import com.example.snaphq.video.OutputTarget
 import com.example.snaphq.video.ShareMode
 import com.example.snaphq.video.VideoOptimizer
 
@@ -42,12 +43,15 @@ class MainActivity : ComponentActivity() {
 
     private val optimizer by lazy { VideoOptimizer(applicationContext) }
 
+    private lateinit var targetGroup: RadioGroup
     private lateinit var platformGroup: RadioGroup
     private lateinit var presetGroup: RadioGroup
     private lateinit var pickButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
 
+    private var targetStreakRadioId = View.NO_ID
+    private var targetStory4kRadioId = View.NO_ID
     private var fps30RadioId = View.NO_ID
     private var fps60RadioId = View.NO_ID
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
@@ -146,12 +150,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun currentOptions(): OptimizeOptions {
+        val target = if (targetGroup.checkedRadioButtonId == targetStory4kRadioId) {
+            OutputTarget.STORY_4K
+        } else {
+            OutputTarget.STREAK_1080P
+        }
         val fps = if (platformGroup.checkedRadioButtonId == fps60RadioId) 60 else 30
         val preset = presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
         return OptimizeOptions(
             targetFps = fps,
             colorPreset = preset,
-            shareMode = ShareMode.DIRECT_CHAT_SEND
+            shareMode = ShareMode.DIRECT_CHAT_SEND,
+            outputTarget = target
         )
     }
 
@@ -224,6 +234,7 @@ class MainActivity : ComponentActivity() {
         val idle = !isProcessing
         pickButton.isEnabled = idle
         pickButton.alpha = if (idle) 1f else 0.5f
+        setGroupEnabled(targetGroup, idle)
         setGroupEnabled(platformGroup, idle)
         setGroupEnabled(presetGroup, idle)
     }
@@ -276,9 +287,19 @@ class MainActivity : ComponentActivity() {
             textSize = 14f
         }, matchWrap(0, 0, 0, dp(18)))
 
+        targetGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
+        val streakRadio = styledRadio("الستريك والمحادثات (1080p)")
+        val story4kRadio = styledRadio("الستوري (4K فائق الوضوح)")
+        targetStreakRadioId = streakRadio.id
+        targetStory4kRadioId = story4kRadio.id
+        targetGroup.addView(streakRadio, radioParams())
+        targetGroup.addView(story4kRadio, radioParams())
+        targetGroup.check(targetStreakRadioId)
+        content.addView(card("وجهة الرفع", targetGroup), matchWrap(0, 0, 0, dp(12)))
+
         platformGroup = RadioGroup(this).apply { orientation = LinearLayout.VERTICAL }
-        val fps30Radio = styledRadio("سناب شات قياسي (1080p 30fps)")
-        val fps60Radio = styledRadio("سلاسة فائقة (1080p 60fps)")
+        val fps30Radio = styledRadio("سناب شات قياسي (30fps)")
+        val fps60Radio = styledRadio("سلاسة فائقة (60fps)")
         fps30RadioId = fps30Radio.id
         fps60RadioId = fps60Radio.id
         platformGroup.addView(fps30Radio, radioParams())
