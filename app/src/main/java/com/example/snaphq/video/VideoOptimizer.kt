@@ -441,324 +441,434 @@ void main() {
 }
 """.trimIndent()
 
-// NOTE: keep this shader ASCII-only (including comments) to avoid driver compile issues.
-private val COLOR_FRAGMENT_SHADER = """
+// NOTE: keep all GLSL shaders ASCII-only (including comments) to avoid driver compile issues.
+// Pass 0: External OES -> clean 2x2 downsample (for 4K -> 1080p) + HDR->SDR BT.709 into upright 2D FBO.
+private val PRE_SDR_FRAGMENT_SHADER = """
 #extension GL_OES_EGL_image_external : require
 precision highp float;
 
 varying vec2 vTextureCoord;
 uniform samplerExternalOES sTexture;
-uniform sampler2D sPrevTex;
-uniform int uHasPrev;
-uniform vec2 uInvOutSize;
-uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uHdrType;     // 0 = SDR, 1 = HDR10 PQ, 2 = HLG
 uniform vec2 uTexelSize;
-uniform vec2 uOutTexelSize;
 uniform float uDownRatio;
 uniform vec2 uUvMin;
 uniform vec2 uUvMax;
 
-const float OVERSHOOT  = 0.010;
-const float T_MAX      = 0.08;
-const float K_FINE     = 0.65;
-const float K_RCAS     = 0.75;
-const float K_CLARITY  = 0.55;
-const float GLEAM_POS  = 0.42;
-const float GLEAM_LIFT = 0.010;
-const float BILAT_K    = 250.0;
-
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-
-// BT.2020 -> BT.709 primaries (column-major)
 const mat3 BT2020_TO_709 = mat3(
    1.6605, -0.1246, -0.0182,
   -0.5876,  1.1329, -0.1006,
   -0.0728, -0.0083,  1.1187);
 
-float luma(vec3 c) { return dot(c, LUMA); }
-
-// Stage 0: transfer functions and HDR -> SDR
 vec3 linearToDisplay(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
-  return mix(hi, lo, step(c, vec3(0.0031308)));
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, step(c, vec3(0.0031308)));
 }
 
 vec3 pqToLinear(vec3 e) {
-  const float m1 = 0.1593017578125;
-  const float m2 = 78.84375;
-  const float c1 = 0.8359375;
-  const float c2 = 18.8515625;
-  const float c3 = 18.6875;
-  vec3 p = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
-  vec3 num = max(p - vec3(c1), vec3(0.0));
-  vec3 den = max(vec3(c2) - c3 * p, vec3(1e-5));
-  return pow(num / den, vec3(1.0 / m1));
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    vec3 p = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
+    vec3 num = max(p - vec3(c1), vec3(0.0));
+    vec3 den = max(vec3(c2) - c3 * p, vec3(1e-5));
+    return pow(num / den, vec3(1.0 / m1));
 }
 
 vec3 hlgToScene(vec3 e) {
-  const float a = 0.17883277;
-  const float b = 0.28466892;
-  const float c = 0.55991073;
-  e = max(e, vec3(0.0));
-  vec3 lo = e * e / 3.0;
-  vec3 hi = (exp((e - vec3(c)) / a) + vec3(b)) / 12.0;
-  return mix(hi, lo, step(e, vec3(0.5)));
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    e = max(e, vec3(0.0));
+    vec3 lo = e * e / 3.0;
+    vec3 hi = (exp((e - vec3(c)) / a) + vec3(b)) / 12.0;
+    return mix(hi, lo, step(e, vec3(0.5)));
 }
 
 vec3 hdrToSdr(vec3 v) {
-  if (uHdrType <= 0) return v;
-  vec3 lin;
-  if (uHdrType == 1) {
-    lin = pqToLinear(v) * (10000.0 / 203.0);
-  } else {
-    vec3 s = hlgToScene(v);
-    float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
-    lin = s * pow(max(ys, 1e-4), 0.2) * (1000.0 / 203.0);
-  }
-  lin = max(BT2020_TO_709 * lin, vec3(0.0));
-  float m = max(max(lin.r, lin.g), lin.b);
-  const float knee = 0.90;
-  if (m > knee) {
-    float s = (m - knee) / (1.0 - knee);
-    float mapped = knee + (1.0 - knee) * s / (1.0 + s);
-    lin *= mapped / m;
-  }
-  return linearToDisplay(lin);
+    if (uHdrType <= 0) return v;
+    vec3 lin;
+    if (uHdrType == 1) {
+        lin = pqToLinear(v) * (10000.0 / 203.0);
+    } else {
+        vec3 s = hlgToScene(v);
+        float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
+        lin = s * pow(max(ys, 1e-4), 0.2) * (1000.0 / 203.0);
+    }
+    lin = max(BT2020_TO_709 * lin, vec3(0.0));
+    float m = max(max(lin.r, lin.g), lin.b);
+    const float knee = 0.90;
+    if (m > knee) {
+        float s = (m - knee) / (1.0 - knee);
+        float mapped = knee + (1.0 - knee) * s / (1.0 + s);
+        lin *= mapped / m;
+    }
+    return linearToDisplay(lin);
 }
 
-// Stage 1: clean 2x2 downsample for 4K -> 1080p
 vec3 sampleExt(vec2 uv) {
-  return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
-}
-
-vec3 fetchCenter(vec2 uv) {
-  uv = clamp(uv, uUvMin, uUvMax);
-  vec3 c;
-  if (uDownRatio > 1.25) {
-    vec2 o = uTexelSize * 0.5;
-    c = sampleExt(uv + vec2(-o.x, -o.y))
-      + sampleExt(uv + vec2( o.x, -o.y))
-      + sampleExt(uv + vec2(-o.x,  o.y))
-      + sampleExt(uv + vec2( o.x,  o.y));
-    c *= 0.25;
-  } else {
-    c = sampleExt(uv);
-  }
-  return hdrToSdr(c);
-}
-
-vec3 tapFast(vec2 k) {
-  return hdrToSdr(sampleExt(vTextureCoord + k * uOutTexelSize));
-}
-
-float bw(vec3 a, vec3 b, float ws) {
-  vec3 d = a - b;
-  return ws * exp(-dot(d, d) * BILAT_K);
-}
-
-float min4(float a, float b, float c, float d) {
-  return min(min(a, b), min(c, d));
-}
-
-float max4(float a, float b, float c, float d) {
-  return max(max(a, b), max(c, d));
-}
-
-float casLuma(float c, float n, float s, float e, float w,
-              float mn, float mx, float sharp) {
-  float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
-  float wgt = amp * (-1.0 / mix(8.0, 5.0, sharp));
-  return (c + wgt * (n + s + e + w)) / (1.0 + 4.0 * wgt);
-}
-
-float rcasLuma(float e, float b, float d, float f, float h, float sharp) {
-  float mn4 = min4(b, d, f, h);
-  float mx4 = max4(b, d, f, h);
-  float hitMin = mn4 / max(4.0 * mx4, 0.001);
-  float hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -0.001);
-  float lobe = max(-hitMin, hitMax);
-  lobe = max(-0.20, min(lobe, 0.0)) * sharp;
-  return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
-}
-
-// Universal scene-safe grade: clean whites, natural skin, low-light noise guard, deep blacks.
-vec3 vividGrade(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-
-  // S-curve anchored at 0 and 1: deeper shadows, zero lift.
-  vec3 s = c * c * (3.0 - 2.0 * c);
-  c = mix(c, s, 0.15);
-
-  float y = luma(c);
-  float mx = max(c.r, max(c.g, c.b));
-  float mn = min(c.r, min(c.g, c.b));
-  float chroma = mx - mn;
-
-  // Near-neutral bright surfaces: pull off-white casts toward pure neutral.
-  float hiMask = smoothstep(0.60, 0.88, y);
-  float nearNeutral = 1.0 - smoothstep(0.035, 0.13, chroma);
-  c = mix(c, vec3(y), hiMask * nearNeutral * 0.65);
-
-  // Re-measure after neutralization.
-  y = luma(c);
-  mx = max(c.r, max(c.g, c.b));
-  mn = min(c.r, min(c.g, c.b));
-  chroma = mx - mn;
-
-  // Skin-tone protection in BT.709 CbCr space (works across lighting & skin tones).
-  vec2 cbcr = vec2((c.b - y) / 1.8556, (c.r - y) / 1.5748);
-  float sd = length((cbcr - vec2(-0.080, 0.105)) / vec2(0.070, 0.080));
-  float skin = 1.0 - smoothstep(0.75, 1.35, sd);
-
-  // Warm non-skin textures (wood, food, coffee, autumn tones).
-  float warm = step(c.g, c.r) * step(c.b, c.g);
-  float warmMask = warm * smoothstep(0.10, 0.28, chroma)
-                 * (1.0 - smoothstep(0.55, 0.85, y)) * (1.0 - 0.85 * skin);
-
-  // Low-light & highlight guard on vibrance.
-  float lumAd = smoothstep(0.04, 0.25, y) * (1.0 - 0.60 * smoothstep(0.85, 1.0, y));
-  float vib = 0.22 * (1.0 - smoothstep(0.18, 0.65, chroma)) * lumAd * (1.0 - 0.78 * skin);
-  float sat = 1.0 + vib + 0.08 * warmMask;
-
-  // Clip guard: prevent neon channel clipping.
-  vec3 dv = c - vec3(y);
-  vec3 lim = vec3(1.0e4);
-  if (dv.r > 1e-5) lim.r = (1.0 - y) / dv.r; else if (dv.r < -1e-5) lim.r = -y / dv.r;
-  if (dv.g > 1e-5) lim.g = (1.0 - y) / dv.g; else if (dv.g < -1e-5) lim.g = -y / dv.g;
-  if (dv.b > 1e-5) lim.b = (1.0 - y) / dv.b; else if (dv.b < -1e-5) lim.b = -y / dv.b;
-  sat = max(1.0, min(sat, min(lim.r, min(lim.g, lim.b))));
-
-  c = vec3(y) + dv * sat;
-  return clamp(c, 0.0, 1.0);
+    return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
 }
 
 void main() {
-  vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
-  vec3 c0 = fetchCenter(uv);
-
-  // 3x3 ring at 1.0 output texel.
-  vec3 cN  = fetchCenter(uv + vec2( 0.0, -1.0) * uOutTexelSize);
-  vec3 cS  = fetchCenter(uv + vec2( 0.0,  1.0) * uOutTexelSize);
-  vec3 cE  = fetchCenter(uv + vec2( 1.0,  0.0) * uOutTexelSize);
-  vec3 cW  = fetchCenter(uv + vec2(-1.0,  0.0) * uOutTexelSize);
-  vec3 cNW = fetchCenter(uv + vec2(-1.0, -1.0) * uOutTexelSize);
-  vec3 cNE = fetchCenter(uv + vec2( 1.0, -1.0) * uOutTexelSize);
-  vec3 cSW = fetchCenter(uv + vec2(-1.0,  1.0) * uOutTexelSize);
-  vec3 cSE = fetchCenter(uv + vec2( 1.0,  1.0) * uOutTexelSize);
-
-  float y0  = luma(c0);
-  float yN  = luma(cN);
-  float yS  = luma(cS);
-  float yE  = luma(cE);
-  float yW  = luma(cW);
-  float yNW = luma(cNW);
-  float yNE = luma(cNE);
-  float ySW = luma(cSW);
-  float ySE = luma(cSE);
-
-  float lmn = min(y0, min(min4(yN, yS, yE, yW), min4(yNW, yNE, ySW, ySE)));
-  float lmx = max(y0, max(max4(yN, yS, yE, yW), max4(yNW, yNE, ySW, ySE)));
-  float range = lmx - lmn;
-
-  // Separate flat-area denoise mask from detail sharpening gate.
-  float flatDenoise = 1.0 - smoothstep(0.015, 0.045, range);
-  float sharpGate   = smoothstep(0.012, 0.045, range);
-
-  // NATURAL mode: light CAS only
-  if (uColorMode == 0) {
-    float cas = casLuma(y0, yN, yS, yE, yW, lmn, lmx, 0.35);
-    float d = clamp(cas - y0, -0.06, 0.06);
-    float yT = clamp(y0 + d * sharpGate, lmn - 0.005, lmx + 0.005);
-    gl_FragColor = vec4(clamp(c0 + vec3(yT - y0), 0.0, 1.0), 1.0);
-    return;
-  }
-
-  // SNAPHD_VIVID mode:
-  // 1) Bilateral spatial denoise in genuinely flat regions only (sky, walls, dark shadows).
-  float wC = 1.5;
-  float wA = bw(c0, cN, 1.0) + bw(c0, cS, 1.0) + bw(c0, cE, 1.0) + bw(c0, cW, 1.0);
-  float wB = bw(c0, cNW, 0.7) + bw(c0, cNE, 0.7) + bw(c0, cSW, 0.7) + bw(c0, cSE, 0.7);
-  vec3 acc = c0 * wC
-    + cN  * bw(c0, cN, 1.0)  + cS  * bw(c0, cS, 1.0)
-    + cE  * bw(c0, cE, 1.0)  + cW  * bw(c0, cW, 1.0)
-    + cNW * bw(c0, cNW, 0.7) + cNE * bw(c0, cNE, 0.7)
-    + cSW * bw(c0, cSW, 0.7) + cSE * bw(c0, cSE, 0.7);
-  vec3 bilat = acc / (wC + wA + wB);
-  vec3 base = mix(c0, bilat, flatDenoise * 0.70);
-  float yB = luma(base);
-
-  // 2) Fine band: AMD CAS at 1.0 texel.
-  float casY = casLuma(yB, yN, yS, yE, yW, min(lmn, yB), max(lmx, yB), 0.78);
-  float dFine = casY - yB;
-
-  // 3) 720p-surviving band: FSR RCAS at 1.85 texel.
-  float yRN = luma(tapFast(vec2( 0.0, -1.85)));
-  float yRS = luma(tapFast(vec2( 0.0,  1.85)));
-  float yRE = luma(tapFast(vec2( 1.85,  0.0)));
-  float yRW = luma(tapFast(vec2(-1.85,  0.0)));
-  float rcasY = rcasLuma(yB, yRN, yRW, yRE, yRS, 0.68);
-  float dRcas = rcasY - yB;
-
-  // 4) Medium structural band: DoG 3D clarity at 3.5 texel + upper-midtone gleam.
-  float r = 3.5;
-  float rd = 3.5 * 0.70710678;
-  float yM0 = luma(tapFast(vec2( 0.0, -r)));
-  float yM1 = luma(tapFast(vec2( 0.0,  r)));
-  float yM2 = luma(tapFast(vec2( r,  0.0)));
-  float yM3 = luma(tapFast(vec2(-r,  0.0)));
-  float yM4 = luma(tapFast(vec2(-rd, -rd)));
-  float yM5 = luma(tapFast(vec2( rd, -rd)));
-  float yM6 = luma(tapFast(vec2(-rd,  rd)));
-  float yM7 = luma(tapFast(vec2( rd,  rd)));
-  float blur = (yB * 2.0 + yM0 + yM1 + yM2 + yM3 + yM4 + yM5 + yM6 + yM7) / 10.0;
-  float dog = yB - blur;
-
-  float midMask   = smoothstep(0.08, 0.30, yB) * (1.0 - smoothstep(0.82, 0.97, yB));
-  float gleamMask = smoothstep(0.50, 0.64, yB) * (1.0 - smoothstep(0.84, 0.94, yB));
-  float dGleam    = max(dog, 0.0) * GLEAM_POS * gleamMask;
-
-  float dTot = (dFine * K_FINE + dRcas * K_RCAS + dog * K_CLARITY * midMask + dGleam) * sharpGate;
-  dTot = clamp(dTot, -0.20, 0.20);
-
-  // Halo guard: clamp to local neighborhood extrema.
-  float gmn = min(lmn, min(min4(yRN, yRS, yRE, yRW), min(min4(yM0, yM1, yM2, yM3), min4(yM4, yM5, yM6, yM7))));
-  float gmx = max(lmx, max(max4(yRN, yRS, yRE, yRW), max(max4(yM0, yM1, yM2, yM3), max4(yM4, yM5, yM6, yM7))));
-  float yOut = clamp(yB + dTot, gmn - OVERSHOOT, gmx + OVERSHOOT);
-  float dGleamLift = GLEAM_LIFT * gleamMask * sharpGate;
-
-  vec3 col = clamp(base + vec3((yOut - yB) + dGleamLift), 0.0, 1.0);
-
-  // 5) Color: clean neutral whites, natural skin, rich universal vibrance, deep blacks.
-  col = vividGrade(col);
-
-  // 6) Ultra-low temporal blend: flat and static pixels only (zero ghosting).
-  if (uHasPrev > 0) {
-    vec3 prev = texture2D(sPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
-    vec3 ad = abs(prev - col);
-    float dMax = max(ad.r, max(ad.g, ad.b));
-    float motion = smoothstep(0.012, 0.05, dMax);
-    float t = T_MAX * flatDenoise * (1.0 - motion);
-    col = mix(col, prev, t);
-  }
-
-  // 7) Tiny static dither against 8-bit HEVC banding.
-  float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  col += (h - 0.5) * (0.8 / 255.0);
-
-  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
+    vec3 c;
+    if (uDownRatio > 1.25) {
+        vec2 o = uTexelSize * 0.5;
+        c = sampleExt(uv + vec2(-o.x, -o.y))
+          + sampleExt(uv + vec2( o.x, -o.y))
+          + sampleExt(uv + vec2(-o.x,  o.y))
+          + sampleExt(uv + vec2( o.x,  o.y));
+        c *= 0.25;
+    } else {
+        c = sampleExt(uv);
+    }
+    vec3 sdr = clamp(hdrToSdr(c), 0.0, 1.0);
+    gl_FragColor = vec4(sdr, 1.0);
 }
 """.trimIndent()
 
-private val BLIT_VERTEX_SHADER = """
+private val SCREEN_VERTEX_SHADER = """
 attribute vec4 aPosition;
 attribute vec4 aTextureCoord;
 varying vec2 vTexCoord;
 void main() {
     gl_Position = aPosition;
     vTexCoord = aTextureCoord.xy;
+}
+""".trimIndent()
+
+// Pass 1: 2x downsample pyramid (full -> half, half -> quarter). Stores filtered RGB + BT.709 luma in alpha.
+private val PYRAMID_DOWN_FRAGMENT_SHADER = """
+precision highp float;
+
+varying vec2 vTexCoord;
+uniform sampler2D uSrc;
+uniform vec2 uSrcTexel;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 fetchAt(vec2 o) {
+    return texture2D(uSrc, vTexCoord + o * uSrcTexel).rgb;
+}
+
+void main() {
+    vec3 c = fetchAt(vec2( 0.0,  0.0)) * 0.5;
+    c += fetchAt(vec2(-1.0, -1.0)) * 0.125;
+    c += fetchAt(vec2( 1.0, -1.0)) * 0.125;
+    c += fetchAt(vec2(-1.0,  1.0)) * 0.125;
+    c += fetchAt(vec2( 1.0,  1.0)) * 0.125;
+    gl_FragColor = vec4(c, dot(c, LUMA));
+}
+""".trimIndent()
+
+// Pass 2 (Hybrid v4): 3-band FBO Local Laplacian remap + directional edge tightening + zero plastic smoothing.
+private val CLARITY_FRAGMENT_SHADER = """
+precision highp float;
+
+varying vec2 vTexCoord;
+uniform sampler2D uFull;
+uniform sampler2D uHalf;
+uniform sampler2D uQuarter;
+uniform sampler2D uPrevTex;
+uniform int uHasPrev;
+uniform vec2 uTexel;
+uniform vec2 uInvOutSize;
+uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// Multi-scale remap parameters
+const float FINE_BOOST   = 0.45;
+const float MID_BOOST    = 1.05;
+const float BROAD_BOOST  = 0.60;
+const float S_FINE       = 0.035;
+const float S_MID        = 0.050;
+const float S_BROAD      = 0.070;
+const float KNEE         = 2.5;
+const float R_MID        = 2.62;
+
+// Directional pre-downscale edge tightening (kills downscale blur & staircase aliasing)
+const float DIR_BETA     = 0.16;
+const float DIR_TAN      = 0.35;
+const float SIGMA0       = 0.008;
+const float DARK_MUL     = 2.2;
+const float SNR_LO       = 2.4;
+const float SNR_HI       = 5.5;
+const float COH_LO       = 0.35;
+const float COH_HI       = 0.70;
+const float CORE_SIG     = 1.6;
+
+// Subtle optical denoise (0.08 keeps natural lens micro-texture intact, zero plastic smoothing)
+const float LUMA_DENOISE   = 0.08;
+const float CHROMA_DENOISE = 0.45;
+const float T_MAX          = 0.06;
+
+// Grade & highlight controls
+const float HI_CLEAN     = 0.65;
+const float VIBRANCE     = 0.24;
+const float SKIN_PROTECT = 0.85;
+const float BLACK_POINT  = 0.010;
+const float GLEAM_GAIN   = 0.20;
+const float GLEAM_LIFT   = 0.008;
+
+vec3 S(float x, float y) {
+    return texture2D(uFull, vTexCoord + vec2(x, y) * uTexel).rgb;
+}
+
+float LS(vec2 off) {
+    return dot(texture2D(uFull, vTexCoord + off * uTexel).rgb, LUMA);
+}
+
+float boxStep(float x, float lo, float hi, float soft) {
+    return smoothstep(lo - soft, lo, x) * (1.0 - smoothstep(hi, hi + soft, x));
+}
+
+float smoothCap(float x, float c) {
+    return x * inversesqrt(1.0 + (x * x) / max(c * c, 1e-6));
+}
+
+float remapBand(float d, float s, float boost, float posR, float negR) {
+    float a = abs(d);
+    float t = a / s;
+    float bell = smoothstep(0.25, 0.85, t) * (1.0 - smoothstep(1.0, 4.0, t));
+    float b = a * (1.0 + boost * bell);
+    float k = s * KNEE;
+    float over = max(b - k, 0.0);
+    float r = mix(negR, posR, step(0.0, d));
+    float c = min(b, k) + over * r / (1.0 + over / (2.0 * k));
+    return sign(d) * c;
+}
+
+void bil(vec3 c, float l, float lRef, float wSp, float inv,
+         inout vec3 acc, inout float ws) {
+    float dl = l - lRef;
+    float w = wSp * exp(-(dl * dl) * inv);
+    acc += c * w;
+    ws += w;
+}
+
+void main() {
+    vec3 cC  = S( 0.0,  0.0);
+    vec3 cL  = S(-1.0,  0.0);
+    vec3 cR  = S( 1.0,  0.0);
+    vec3 cU  = S( 0.0, -1.0);
+    vec3 cD  = S( 0.0,  1.0);
+    vec3 cUL = S(-1.0, -1.0);
+    vec3 cUR = S( 1.0, -1.0);
+    vec3 cDL = S(-1.0,  1.0);
+    vec3 cDR = S( 1.0,  1.0);
+
+    float lC  = dot(cC,  LUMA);
+    float lL  = dot(cL,  LUMA);
+    float lR  = dot(cR,  LUMA);
+    float lU  = dot(cU,  LUMA);
+    float lD  = dot(cD,  LUMA);
+    float lUL = dot(cUL, LUMA);
+    float lUR = dot(cUR, LUMA);
+    float lDL = dot(cDL, LUMA);
+    float lDR = dot(cDR, LUMA);
+
+    float minL = min(lC, min(min(lL, lR), min(lU, lD)));
+    minL = min(minL, min(min(lUL, lUR), min(lDL, lDR)));
+    float maxL = max(lC, max(max(lL, lR), max(lU, lD)));
+    maxL = max(maxL, max(max(lUL, lUR), max(lDL, lDR)));
+    float rng = maxL - minL;
+
+    // NATURAL mode: light CAS sharpening only
+    if (uColorMode == 0) {
+        float amp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 0.001), 0.0, 1.0));
+        float wgt = amp * (-1.0 / mix(8.0, 5.0, 0.35));
+        float cas = (lC + wgt * (lU + lD + lR + lL)) / (1.0 + 4.0 * wgt);
+        float sharpGate = smoothstep(0.012, 0.045, rng);
+        float d = clamp(cas - lC, -0.06, 0.06) * sharpGate;
+        float yT = clamp(lC + d, minL - 0.005, maxL + 0.005);
+        gl_FragColor = vec4(clamp(cC + vec3(yT - lC), 0.0, 1.0), 1.0);
+        return;
+    }
+
+    // 1) Very light flat-area denoise (0.08 keeps optical texture natural)
+    float flatM = 1.0 - smoothstep(0.015, 0.055, rng);
+    float sigR = 0.012 + 0.05 * LUMA_DENOISE;
+    float inv = 1.0 / (2.0 * sigR * sigR);
+    vec3 acc = cC;
+    float ws = 1.0;
+    bil(cL,  lL,  lC, 0.6065, inv, acc, ws);
+    bil(cR,  lR,  lC, 0.6065, inv, acc, ws);
+    bil(cU,  lU,  lC, 0.6065, inv, acc, ws);
+    bil(cD,  lD,  lC, 0.6065, inv, acc, ws);
+    bil(cUL, lUL, lC, 0.3679, inv, acc, ws);
+    bil(cUR, lUR, lC, 0.3679, inv, acc, ws);
+    bil(cDL, lDL, lC, 0.3679, inv, acc, ws);
+    bil(cDR, lDR, lC, 0.3679, inv, acc, ws);
+    vec3 rgbD = mix(cC, acc / ws, flatM * min(LUMA_DENOISE * 4.0, 1.0));
+    float Lb = dot(rgbD, LUMA);
+
+    // 2) Skin mask in BT.709 YCbCr (protects faces from over-sharpening and saturation)
+    float cb0 = dot(cC, vec3(-0.1146, -0.3854,  0.5000));
+    float cr0 = dot(cC, vec3( 0.5000, -0.4542, -0.0458));
+    float skin0 = boxStep(cb0, -0.20, -0.01, 0.04) * boxStep(cr0, 0.03, 0.17, 0.035)
+                * smoothstep(0.0, 0.03, cC.r - cC.g)
+                * smoothstep(-0.03, 0.03, cC.g - cC.b)
+                * smoothstep(0.10, 0.25, lC);
+
+    // 3) Structure tensor directional edge tightening + tangent anti-aliasing
+    float gx1 = ((lU + lC) - (lUL + lL)) * 0.5;
+    float gy1 = ((lL + lC) - (lUL + lU)) * 0.5;
+    float gx2 = ((lUR + lR) - (lU + lC)) * 0.5;
+    float gy2 = ((lC + lR) - (lU + lUR)) * 0.5;
+    float gx3 = ((lC + lD) - (lL + lDL)) * 0.5;
+    float gy3 = ((lDL + lD) - (lL + lC)) * 0.5;
+    float gx4 = ((lR + lDR) - (lC + lD)) * 0.5;
+    float gy4 = ((lD + lDR) - (lC + lR)) * 0.5;
+
+    float Jxx = 0.25 * (gx1 * gx1 + gx2 * gx2 + gx3 * gx3 + gx4 * gx4);
+    float Jyy = 0.25 * (gy1 * gy1 + gy2 * gy2 + gy3 * gy3 + gy4 * gy4);
+    float Jxy = 0.25 * (gx1 * gy1 + gx2 * gy2 + gx3 * gy3 + gx4 * gy4);
+
+    float tr = Jxx + Jyy;
+    float disc = sqrt(max((Jxx - Jyy) * (Jxx - Jyy) + 4.0 * Jxy * Jxy, 0.0));
+    float coh = disc / (tr + 1.0e-7);
+    float E = sqrt(tr);
+
+    float useX = step(Jyy, Jxx);
+    vec2 vDir = mix(vec2(2.0 * Jxy, Jyy - Jxx + disc), vec2(Jxx - Jyy + disc, 2.0 * Jxy), useX);
+    float vl = dot(vDir, vDir);
+    vDir = mix(vec2(1.0, 0.0), vDir * inversesqrt(max(vl, 1.0e-12)), step(1.0e-12, vl));
+    vec2 tDir = vec2(-vDir.y, vDir.x);
+
+    float sigma = SIGMA0 * mix(DARK_MUL, 1.0, smoothstep(0.03, 0.45, Lb));
+    float gSnr = smoothstep(SNR_LO, SNR_HI, E / sigma);
+    float gCoh = smoothstep(COH_LO, COH_HI, coh);
+
+    float lm = LS(-vDir);
+    float lp = LS(vDir);
+    float lapA = lm + lp - 2.0 * lC;
+    float TA = CORE_SIG * sigma;
+    float wA = (lapA * lapA) / (lapA * lapA + TA * TA + 1.0e-9);
+    float dDir = -DIR_BETA * lapA * wA * gSnr * gCoh * (1.0 - 0.30 * skin0);
+
+    float ltA = LS(-tDir);
+    float ltB = LS(tDir);
+    float baseT = 0.25 * (ltA + ltB) + 0.5 * lC;
+    float dTan = (baseT - lC) * DIR_TAN * gSnr * gCoh;
+
+    // 4) 3-Band Multi-Scale Local Laplacian Remap
+    float G1 = 0.2041 * lC
+             + 0.1239 * (lL + lR + lU + lD)
+             + 0.0751 * (lUL + lUR + lDL + lDR);
+
+    float B2 = 0.25 * lC
+             + 0.125  * (LS(vec2(-R_MID, 0.0)) + LS(vec2(R_MID, 0.0)) + LS(vec2(0.0, -R_MID)) + LS(vec2(0.0, R_MID)))
+             + 0.0625 * (LS(vec2(-R_MID, -R_MID)) + LS(vec2(R_MID, -R_MID)) + LS(vec2(-R_MID, R_MID)) + LS(vec2(R_MID, R_MID)));
+
+    vec4 hS = texture2D(uHalf, vTexCoord);
+    float Ql = texture2D(uQuarter, vTexCoord).a;
+
+    float d1 = Lb - G1;
+    float d2 = G1 - B2;
+    float d3 = hS.a - Ql;
+
+    float edge = smoothstep(0.10, 0.32, max(rng, abs(d3) * 2.5));
+    float bo1 = FINE_BOOST  * (1.0 - 0.35 * edge) * (1.0 - 0.35 * skin0);
+    float bo2 = MID_BOOST   * (1.0 - 0.60 * edge) * (1.0 - 0.20 * skin0);
+    float bo3 = BROAD_BOOST * (1.0 - 0.90 * edge);
+
+    float dl1 = remapBand(d1, S_FINE,  bo1, 0.90, 1.00) - d1;
+    float dl2 = remapBand(d2, S_MID,   bo2, 0.70, 0.92) - d2;
+    float dl3 = remapBand(d3, S_BROAD, bo3, 0.55, 0.85) - d3;
+
+    float gleamMask = smoothstep(0.50, 0.64, Lb) * (1.0 - smoothstep(0.84, 0.95, Lb));
+    float dGleam = max(d2 + 0.5 * d3, 0.0) * GLEAM_GAIN * gleamMask * (1.0 - skin0);
+
+    float dL = dl1 + dl2 + dl3 + dDir + dTan + dGleam;
+
+    // Halo guards: smooth cap + shadow/highlight gates + local range limiter
+    float capHi = mix(0.12, 0.032, edge);
+    float capLo = mix(0.14, 0.065, edge);
+    dL = smoothCap(dL, mix(capLo, capHi, step(0.0, dL)));
+
+    float shadowGate = smoothstep(0.03, 0.20, Lb);
+    dL = mix(dL * shadowGate, dL, step(dL, 0.0));
+
+    float hiGate = 1.0 - 0.85 * smoothstep(0.85, 1.0, Lb);
+    dL = mix(dL, dL * hiGate, step(0.0, dL));
+
+    float Lnew = Lb + dL;
+    Lnew = min(Lnew, maxL + mix(0.075, 0.015, edge));
+    Lnew = max(Lnew, minL - mix(0.075, 0.020, edge));
+    float dLf = Lnew - Lb + GLEAM_LIFT * gleamMask * (1.0 - flatM) * (1.0 - skin0);
+
+    // 5) Chroma denoise guided by half-res color + neutral white cleanup
+    vec3 cChroma = rgbD - vec3(Lb);
+    vec3 hChroma = hS.rgb - vec3(hS.a);
+    float cGate = flatM * (1.0 - smoothstep(0.03, 0.10, length(cChroma - hChroma)));
+    vec3 chroma = mix(cChroma, hChroma, cGate * CHROMA_DENOISE);
+
+    float Lf = clamp(Lb + dLf, 0.0, 1.0);
+    float hiM = smoothstep(0.76, 0.96, Lf);
+    chroma *= 1.0 - HI_CLEAN * 0.75 * hiM;
+
+    vec3 rgb = clamp(vec3(Lf) + chroma, 0.0, 1.0);
+
+    // 6) Skin-protected vibrance + warm non-skin texture pop
+    float lum = dot(rgb, LUMA);
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    float mn = min(rgb.r, min(rgb.g, rgb.b));
+    float sat = mx - mn;
+
+    float cb = dot(rgb, vec3(-0.1146, -0.3854,  0.5000));
+    float cr = dot(rgb, vec3( 0.5000, -0.4542, -0.0458));
+    float skin = boxStep(cb, -0.20, -0.01, 0.04) * boxStep(cr, 0.03, 0.17, 0.035)
+               * smoothstep(0.0, 0.03, rgb.r - rgb.g)
+               * smoothstep(-0.03, 0.03, rgb.g - rgb.b)
+               * smoothstep(0.10, 0.25, lum);
+
+    float warm = step(rgb.g, rgb.r) * step(rgb.b, rgb.g);
+    float warmMask = warm * smoothstep(0.10, 0.28, sat)
+                   * (1.0 - smoothstep(0.55, 0.85, lum)) * (1.0 - 0.85 * skin);
+
+    float vib = VIBRANCE
+              * (1.0 - smoothstep(0.18, 0.70, sat))
+              * (1.0 - SKIN_PROTECT * skin)
+              * (1.0 - hiM)
+              * smoothstep(0.04, 0.16, lum)
+              + 0.06 * warmMask;
+
+    // Clip guard so vibrant colors never clip channels
+    vec3 dv = rgb - vec3(lum);
+    float satMul = 1.0 + vib;
+    vec3 lim = vec3(1.0e4);
+    if (dv.r > 1e-5) lim.r = (1.0 - lum) / dv.r; else if (dv.r < -1e-5) lim.r = -lum / dv.r;
+    if (dv.g > 1e-5) lim.g = (1.0 - lum) / dv.g; else if (dv.g < -1e-5) lim.g = -lum / dv.g;
+    if (dv.b > 1e-5) lim.b = (1.0 - lum) / dv.b; else if (dv.b < -1e-5) lim.b = -lum / dv.b;
+    satMul = max(1.0, min(satMul, min(lim.r, min(lim.g, lim.b))));
+    rgb = clamp(vec3(lum) + dv * satMul, 0.0, 1.0);
+
+    // 7) Deep blacks, zero shadow lift
+    rgb = max(rgb - vec3(BLACK_POINT), vec3(0.0)) / (1.0 - BLACK_POINT);
+    float ll = dot(rgb, LUMA);
+    rgb *= mix(0.97, 1.0, smoothstep(0.0, 0.20, ll));
+
+    // 8) Ultra-low temporal blend on static flat pixels only
+    if (uHasPrev > 0) {
+        vec3 prev = texture2D(uPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
+        vec3 ad = abs(prev - rgb);
+        float dMax = max(ad.r, max(ad.g, ad.b));
+        float motion = smoothstep(0.012, 0.05, dMax);
+        float tBlend = T_MAX * flatM * (1.0 - motion);
+        rgb = mix(rgb, prev, tBlend);
+    }
+
+    // 9) Tiny static dither against 8-bit HEVC banding
+    float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    rgb += (h - 0.5) * (0.8 / 255.0);
+
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
 
@@ -1285,6 +1395,10 @@ private class TranscodeSession(
     private var codedHeight = 1920
     private var outWidth = 1080
     private var outHeight = 1920
+    private var halfWidth = 540
+    private var halfHeight = 960
+    private var quarterWidth = 270
+    private var quarterHeight = 480
     private var outFps = 60
     private var bitRate = 16_000_000
     private var timeBaseUs = 0L
@@ -1321,30 +1435,55 @@ private class TranscodeSession(
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var colorProgram = 0
+
+    private var preSdrProgram = 0
+    private var downProgram = 0
+    private var clarityProgram = 0
     private var blitProgram = 0
+
     private var oesTextureId = 0
+    private var sdrFbo = 0
+    private var sdrTex = 0
+    private var halfFbo = 0
+    private var halfTex = 0
+    private var quarterFbo = 0
+    private var quarterTex = 0
     private val pingFbos = IntArray(2)
     private val pingTexs = IntArray(2)
     private var pingIdx = 0
     private var hasPrevFrame = false
 
-    private var aPositionLoc = 0
-    private var aTexCoordLoc = 0
-    private var uMvpLoc = 0
-    private var uTexLoc = 0
-    private var uSamplerLoc = 0
-    private var uPrevTexLoc = 0
-    private var uHasPrevLoc = 0
-    private var uInvOutSizeLoc = 0
-    private var uColorModeLoc = 0
-    private var uHdrTypeLoc = 0
-    private var uTexelSizeLoc = 0
-    private var uOutTexelSizeLoc = 0
-    private var uDownRatioLoc = 0
-    private var uUvMinLoc = 0
-    private var uUvMaxLoc = 0
+    // Pass 0 uniforms (PRE_SDR)
+    private var pPositionLoc = 0
+    private var pTexCoordLoc = 0
+    private var pMvpLoc = 0
+    private var pTexLoc = 0
+    private var pSamplerLoc = 0
+    private var pHdrTypeLoc = 0
+    private var pTexelSizeLoc = 0
+    private var pDownRatioLoc = 0
+    private var pUvMinLoc = 0
+    private var pUvMaxLoc = 0
 
+    // Pass 1 uniforms (PYRAMID_DOWN)
+    private var dPositionLoc = 0
+    private var dTexCoordLoc = 0
+    private var dSrcLoc = 0
+    private var dSrcTexelLoc = 0
+
+    // Pass 2 uniforms (CLARITY)
+    private var cPositionLoc = 0
+    private var cTexCoordLoc = 0
+    private var cFullLoc = 0
+    private var cHalfLoc = 0
+    private var cQuarterLoc = 0
+    private var cPrevTexLoc = 0
+    private var cHasPrevLoc = 0
+    private var cTexelLoc = 0
+    private var cInvOutSizeLoc = 0
+    private var cColorModeLoc = 0
+
+    // Blit uniforms
     private var bPositionLoc = 0
     private var bTexCoordLoc = 0
     private var bTexLoc = 0
@@ -1465,6 +1604,11 @@ private class TranscodeSession(
             outWidth = side
             outHeight = side
         }
+
+        halfWidth = ((outWidth + 1) / 2).coerceAtLeast(1)
+        halfHeight = ((outHeight + 1) / 2).coerceAtLeast(1)
+        quarterWidth = ((halfWidth + 1) / 2).coerceAtLeast(1)
+        quarterHeight = ((halfHeight + 1) / 2).coerceAtLeast(1)
 
         Matrix.setIdentityM(mvpMatrix, 0)
         Matrix.setIdentityM(texMatrix, 0)
@@ -1765,25 +1909,63 @@ private class TranscodeSession(
         }
     }
 
-    private fun setupGl() {
-        colorProgram = GlUtil.createProgram(COLOR_VERTEX_SHADER, COLOR_FRAGMENT_SHADER)
-        aPositionLoc = GLES20.glGetAttribLocation(colorProgram, "aPosition")
-        aTexCoordLoc = GLES20.glGetAttribLocation(colorProgram, "aTextureCoord")
-        uMvpLoc = GLES20.glGetUniformLocation(colorProgram, "uMvpMatrix")
-        uTexLoc = GLES20.glGetUniformLocation(colorProgram, "uTexMatrix")
-        uSamplerLoc = GLES20.glGetUniformLocation(colorProgram, "sTexture")
-        uPrevTexLoc = GLES20.glGetUniformLocation(colorProgram, "sPrevTex")
-        uHasPrevLoc = GLES20.glGetUniformLocation(colorProgram, "uHasPrev")
-        uInvOutSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uInvOutSize")
-        uColorModeLoc = GLES20.glGetUniformLocation(colorProgram, "uColorMode")
-        uHdrTypeLoc = GLES20.glGetUniformLocation(colorProgram, "uHdrType")
-        uTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uTexelSize")
-        uOutTexelSizeLoc = GLES20.glGetUniformLocation(colorProgram, "uOutTexelSize")
-        uDownRatioLoc = GLES20.glGetUniformLocation(colorProgram, "uDownRatio")
-        uUvMinLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMin")
-        uUvMaxLoc = GLES20.glGetUniformLocation(colorProgram, "uUvMax")
+    private fun createFboTarget(w: Int, h: Int, filter: Int): Pair<Int, Int> {
+        val t = IntArray(1)
+        val f = IntArray(1)
+        GLES20.glGenTextures(1, t, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, filter)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, filter)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+        )
+        GLES20.glGenFramebuffers(1, f, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, t[0], 0
+        )
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            throw RuntimeException("FBO incomplete for ${w}x${h}")
+        }
+        return Pair(f[0], t[0])
+    }
 
-        blitProgram = GlUtil.createProgram(BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
+    private fun setupGl() {
+        preSdrProgram = GlUtil.createProgram(COLOR_VERTEX_SHADER, PRE_SDR_FRAGMENT_SHADER)
+        pPositionLoc = GLES20.glGetAttribLocation(preSdrProgram, "aPosition")
+        pTexCoordLoc = GLES20.glGetAttribLocation(preSdrProgram, "aTextureCoord")
+        pMvpLoc = GLES20.glGetUniformLocation(preSdrProgram, "uMvpMatrix")
+        pTexLoc = GLES20.glGetUniformLocation(preSdrProgram, "uTexMatrix")
+        pSamplerLoc = GLES20.glGetUniformLocation(preSdrProgram, "sTexture")
+        pHdrTypeLoc = GLES20.glGetUniformLocation(preSdrProgram, "uHdrType")
+        pTexelSizeLoc = GLES20.glGetUniformLocation(preSdrProgram, "uTexelSize")
+        pDownRatioLoc = GLES20.glGetUniformLocation(preSdrProgram, "uDownRatio")
+        pUvMinLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMin")
+        pUvMaxLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMax")
+
+        downProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, PYRAMID_DOWN_FRAGMENT_SHADER)
+        dPositionLoc = GLES20.glGetAttribLocation(downProgram, "aPosition")
+        dTexCoordLoc = GLES20.glGetAttribLocation(downProgram, "aTextureCoord")
+        dSrcLoc = GLES20.glGetUniformLocation(downProgram, "uSrc")
+        dSrcTexelLoc = GLES20.glGetUniformLocation(downProgram, "uSrcTexel")
+
+        clarityProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, CLARITY_FRAGMENT_SHADER)
+        cPositionLoc = GLES20.glGetAttribLocation(clarityProgram, "aPosition")
+        cTexCoordLoc = GLES20.glGetAttribLocation(clarityProgram, "aTextureCoord")
+        cFullLoc = GLES20.glGetUniformLocation(clarityProgram, "uFull")
+        cHalfLoc = GLES20.glGetUniformLocation(clarityProgram, "uHalf")
+        cQuarterLoc = GLES20.glGetUniformLocation(clarityProgram, "uQuarter")
+        cPrevTexLoc = GLES20.glGetUniformLocation(clarityProgram, "uPrevTex")
+        cHasPrevLoc = GLES20.glGetUniformLocation(clarityProgram, "uHasPrev")
+        cTexelLoc = GLES20.glGetUniformLocation(clarityProgram, "uTexel")
+        cInvOutSizeLoc = GLES20.glGetUniformLocation(clarityProgram, "uInvOutSize")
+        cColorModeLoc = GLES20.glGetUniformLocation(clarityProgram, "uColorMode")
+
+        blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
         bPositionLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
         bTexCoordLoc = GLES20.glGetAttribLocation(blitProgram, "aTextureCoord")
         bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
@@ -1797,26 +1979,22 @@ private class TranscodeSession(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        GLES20.glGenFramebuffers(2, pingFbos, 0)
-        GLES20.glGenTextures(2, pingTexs, 0)
+        val sdrTarget = createFboTarget(outWidth, outHeight, GLES20.GL_LINEAR)
+        sdrFbo = sdrTarget.first
+        sdrTex = sdrTarget.second
+
+        val halfTarget = createFboTarget(halfWidth, halfHeight, GLES20.GL_LINEAR)
+        halfFbo = halfTarget.first
+        halfTex = halfTarget.second
+
+        val quarterTarget = createFboTarget(quarterWidth, quarterHeight, GLES20.GL_LINEAR)
+        quarterFbo = quarterTarget.first
+        quarterTex = quarterTarget.second
+
         for (i in 0 until 2) {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[i])
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, outWidth, outHeight, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
-            )
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[i])
-            GLES20.glFramebufferTexture2D(
-                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D, pingTexs[i], 0
-            )
-            if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                throw RuntimeException("Temporal FBO incomplete")
-            }
+            val pTarget = createFboTarget(outWidth, outHeight, GLES20.GL_NEAREST)
+            pingFbos[i] = pTarget.first
+            pingTexs[i] = pTarget.second
         }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
@@ -1847,64 +2025,99 @@ private class TranscodeSession(
         uvMaxY = maxOf(uvTmpA[1], uvTmpB[1])
     }
 
+    private fun drawQuad(posLoc: Int, texLoc: Int) {
+        quadVertices.position(0)
+        quadTexCoords.position(0)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 8, quadVertices)
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 8, quadTexCoords)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(texLoc)
+    }
+
     private fun drawColorPass() {
         val prevIdx = 1 - pingIdx
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[pingIdx])
-        GLES20.glViewport(0, 0, outWidth, outHeight)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        GLES20.glUseProgram(colorProgram)
+        // Pass 0: External OES -> upright SDR BT.709 FBO (sdrFbo)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sdrFbo)
+        GLES20.glViewport(0, 0, outWidth, outHeight)
+        GLES20.glUseProgram(preSdrProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glUniform1i(uSamplerLoc, 0)
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[prevIdx])
-        GLES20.glUniform1i(uPrevTexLoc, 1)
-        GLES20.glUniform1i(uHasPrevLoc, if (hasPrevFrame) 1 else 0)
-        GLES20.glUniform2f(uInvOutSizeLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
-
-        GLES20.glUniform1i(uColorModeLoc, options.colorPreset.glMode)
-        GLES20.glUniform1i(uHdrTypeLoc, hdrType)
+        GLES20.glUniform1i(pSamplerLoc, 0)
+        GLES20.glUniform1i(pHdrTypeLoc, hdrType)
 
         val texelX = 1f / codedWidth.coerceAtLeast(1).toFloat()
         val texelY = 1f / codedHeight.coerceAtLeast(1).toFloat()
         val outStep = (maxOf(codedWidth, codedHeight).toFloat() /
             maxOf(outWidth, outHeight).coerceAtLeast(1).toFloat()).coerceAtLeast(1f)
-        GLES20.glUniform2f(uTexelSizeLoc, texelX, texelY)
-        GLES20.glUniform2f(uOutTexelSizeLoc, texelX * outStep, texelY * outStep)
-        GLES20.glUniform1f(uDownRatioLoc, outStep)
-        GLES20.glUniform2f(uUvMinLoc, uvMinX, uvMinY)
-        GLES20.glUniform2f(uUvMaxLoc, uvMaxX, uvMaxY)
-
-        GLES20.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
-        GLES20.glUniformMatrix4fv(uTexLoc, 1, false, texMatrix, 0)
-
-        GLES20.glEnableVertexAttribArray(aPositionLoc)
-        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 8, quadVertices)
-        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 8, quadTexCoords)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glDisableVertexAttribArray(aPositionLoc)
-        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform2f(pTexelSizeLoc, texelX, texelY)
+        GLES20.glUniform1f(pDownRatioLoc, outStep)
+        GLES20.glUniform2f(pUvMinLoc, uvMinX, uvMinY)
+        GLES20.glUniform2f(pUvMaxLoc, uvMaxX, uvMaxY)
+        GLES20.glUniformMatrix4fv(pMvpLoc, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(pTexLoc, 1, false, texMatrix, 0)
+        drawQuad(pPositionLoc, pTexCoordLoc)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
+        if (options.colorPreset.glMode != 0) {
+            // Pass 1a: full -> half (540x960)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, halfFbo)
+            GLES20.glViewport(0, 0, halfWidth, halfHeight)
+            GLES20.glUseProgram(downProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sdrTex)
+            GLES20.glUniform1i(dSrcLoc, 0)
+            GLES20.glUniform2f(dSrcTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
+            drawQuad(dPositionLoc, dTexCoordLoc)
+
+            // Pass 1b: half -> quarter (270x480)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, quarterFbo)
+            GLES20.glViewport(0, 0, quarterWidth, quarterHeight)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, halfTex)
+            GLES20.glUniform1i(dSrcLoc, 0)
+            GLES20.glUniform2f(dSrcTexelLoc, 1f / halfWidth.toFloat(), 1f / halfHeight.toFloat())
+            drawQuad(dPositionLoc, dTexCoordLoc)
+        }
+
+        // Pass 2: 3-band Local Laplacian + directional edge tightening -> pingFbos[pingIdx]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[pingIdx])
+        GLES20.glViewport(0, 0, outWidth, outHeight)
+        GLES20.glUseProgram(clarityProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sdrTex)
+        GLES20.glUniform1i(cFullLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, halfTex)
+        GLES20.glUniform1i(cHalfLoc, 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quarterTex)
+        GLES20.glUniform1i(cQuarterLoc, 2)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[prevIdx])
+        GLES20.glUniform1i(cPrevTexLoc, 3)
+
+        GLES20.glUniform1i(cHasPrevLoc, if (hasPrevFrame) 1 else 0)
+        GLES20.glUniform2f(cTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
+        GLES20.glUniform2f(cInvOutSizeLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
+        GLES20.glUniform1i(cColorModeLoc, options.colorPreset.glMode)
+        drawQuad(cPositionLoc, cTexCoordLoc)
+
+        for (u in 3 downTo 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + u)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        }
+
+        // Pass 3: Blit pingTexs[pingIdx] -> encoder Surface (FBO 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(blitProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[pingIdx])
         GLES20.glUniform1i(bTexLoc, 0)
-        GLES20.glEnableVertexAttribArray(bPositionLoc)
-        GLES20.glVertexAttribPointer(bPositionLoc, 2, GLES20.GL_FLOAT, false, 8, quadVertices)
-        GLES20.glEnableVertexAttribArray(bTexCoordLoc)
-        GLES20.glVertexAttribPointer(bTexCoordLoc, 2, GLES20.GL_FLOAT, false, 8, quadTexCoords)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glDisableVertexAttribArray(bPositionLoc)
-        GLES20.glDisableVertexAttribArray(bTexCoordLoc)
+        drawQuad(bPositionLoc, bTexCoordLoc)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
         pingIdx = prevIdx
@@ -2171,15 +2384,31 @@ private class TranscodeSession(
         encoder = null
 
         try {
-            if (colorProgram != 0) GLES20.glDeleteProgram(colorProgram)
+            if (preSdrProgram != 0) GLES20.glDeleteProgram(preSdrProgram)
+            if (downProgram != 0) GLES20.glDeleteProgram(downProgram)
+            if (clarityProgram != 0) GLES20.glDeleteProgram(clarityProgram)
             if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+            if (sdrFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(sdrFbo), 0)
+            if (sdrTex != 0) GLES20.glDeleteTextures(1, intArrayOf(sdrTex), 0)
+            if (halfFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(halfFbo), 0)
+            if (halfTex != 0) GLES20.glDeleteTextures(1, intArrayOf(halfTex), 0)
+            if (quarterFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(quarterFbo), 0)
+            if (quarterTex != 0) GLES20.glDeleteTextures(1, intArrayOf(quarterTex), 0)
             GLES20.glDeleteFramebuffers(2, pingFbos, 0)
             GLES20.glDeleteTextures(2, pingTexs, 0)
         } catch (ignored: Exception) {}
-        colorProgram = 0
+        preSdrProgram = 0
+        downProgram = 0
+        clarityProgram = 0
         blitProgram = 0
         oesTextureId = 0
+        sdrFbo = 0
+        sdrTex = 0
+        halfFbo = 0
+        halfTex = 0
+        quarterFbo = 0
+        quarterTex = 0
 
         try {
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
