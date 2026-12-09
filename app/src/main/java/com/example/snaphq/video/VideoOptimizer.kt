@@ -52,12 +52,18 @@ enum class ShareMode {
     DIRECT_CHAT_SEND
 }
 
+enum class OutputTarget(val glTarget: Int) {
+    STREAK_1080P(0),
+    STORY_4K(1)
+}
+
 const val FPS_AUTO = 0
 
 data class OptimizeOptions(
     val targetFps: Int = 60,
     val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
-    val shareMode: ShareMode = ShareMode.SAVE_ONLY
+    val shareMode: ShareMode = ShareMode.SAVE_ONLY,
+    val outputTarget: OutputTarget = OutputTarget.STREAK_1080P
 )
 
 class VideoOptimizer(context: Context) {
@@ -566,7 +572,9 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 2 (Hybrid v4): 3-band FBO Local Laplacian remap + directional edge tightening + zero plastic smoothing.
+// Pass 2 (Hybrid v5):
+// - uTargetMode == 0 (STREAK_1080P): full v3 crispness (CAS 1px + RCAS 1.85px + DoG 3.5px) + FBO 3D depth + zero plastic smoothing.
+// - uTargetMode == 1 (STORY_4K): optical 4K TikTok-Quality recipe (gentle micro-crispness + 3D Local Laplacian depth + pure whites + warm pop).
 private val CLARITY_FRAGMENT_SHADER = """
 precision highp float;
 
@@ -579,296 +587,256 @@ uniform int uHasPrev;
 uniform vec2 uTexel;
 uniform vec2 uInvOutSize;
 uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
+uniform int uTargetMode;  // 0 = STREAK_1080P, 1 = STORY_4K
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-
-// Multi-scale remap parameters
-const float FINE_BOOST   = 0.45;
-const float MID_BOOST    = 1.05;
-const float BROAD_BOOST  = 0.60;
-const float S_FINE       = 0.035;
-const float S_MID        = 0.050;
-const float S_BROAD      = 0.070;
-const float KNEE         = 2.5;
-const float R_MID        = 2.62;
-
-// Directional pre-downscale edge tightening (kills downscale blur & staircase aliasing)
-const float DIR_BETA     = 0.16;
-const float DIR_TAN      = 0.35;
-const float SIGMA0       = 0.008;
-const float DARK_MUL     = 2.2;
-const float SNR_LO       = 2.4;
-const float SNR_HI       = 5.5;
-const float COH_LO       = 0.35;
-const float COH_HI       = 0.70;
-const float CORE_SIG     = 1.6;
-
-// Subtle optical denoise (0.08 keeps natural lens micro-texture intact, zero plastic smoothing)
-const float LUMA_DENOISE   = 0.08;
-const float CHROMA_DENOISE = 0.45;
-const float T_MAX          = 0.06;
-
-// Grade & highlight controls
-const float HI_CLEAN     = 0.65;
-const float VIBRANCE     = 0.24;
-const float SKIN_PROTECT = 0.85;
-const float BLACK_POINT  = 0.010;
-const float GLEAM_GAIN   = 0.20;
-const float GLEAM_LIFT   = 0.008;
+const float BILAT_K = 250.0;
 
 vec3 S(float x, float y) {
     return texture2D(uFull, vTexCoord + vec2(x, y) * uTexel).rgb;
 }
 
-float LS(vec2 off) {
-    return dot(texture2D(uFull, vTexCoord + off * uTexel).rgb, LUMA);
+float LS(float x, float y) {
+    return dot(S(x, y), LUMA);
+}
+
+float min4(float a, float b, float c, float d) {
+    return min(min(a, b), min(c, d));
+}
+
+float max4(float a, float b, float c, float d) {
+    return max(max(a, b), max(c, d));
 }
 
 float boxStep(float x, float lo, float hi, float soft) {
     return smoothstep(lo - soft, lo, x) * (1.0 - smoothstep(hi, hi + soft, x));
 }
 
-float smoothCap(float x, float c) {
-    return x * inversesqrt(1.0 + (x * x) / max(c * c, 1e-6));
+float casLuma(float c, float n, float s, float e, float w,
+              float mn, float mx, float sharp) {
+    float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
+    float wgt = amp * (-1.0 / mix(8.0, 5.0, sharp));
+    return (c + wgt * (n + s + e + w)) / (1.0 + 4.0 * wgt);
 }
 
-float remapBand(float d, float s, float boost, float posR, float negR) {
-    float a = abs(d);
-    float t = a / s;
-    float bell = smoothstep(0.25, 0.85, t) * (1.0 - smoothstep(1.0, 4.0, t));
-    float b = a * (1.0 + boost * bell);
-    float k = s * KNEE;
-    float over = max(b - k, 0.0);
-    float r = mix(negR, posR, step(0.0, d));
-    float c = min(b, k) + over * r / (1.0 + over / (2.0 * k));
-    return sign(d) * c;
+float rcasLuma(float e, float b, float d, float f, float h, float sharp) {
+    float mn4 = min4(b, d, f, h);
+    float mx4 = max4(b, d, f, h);
+    float hitMin = mn4 / max(4.0 * mx4, 0.001);
+    float hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -0.001);
+    float lobe = max(-hitMin, hitMax);
+    lobe = max(-0.20, min(lobe, 0.0)) * sharp;
+    return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
 }
 
-void bil(vec3 c, float l, float lRef, float wSp, float inv,
-         inout vec3 acc, inout float ws) {
-    float dl = l - lRef;
-    float w = wSp * exp(-(dl * dl) * inv);
-    acc += c * w;
-    ws += w;
+float bw(vec3 a, vec3 b, float ws) {
+    vec3 d = a - b;
+    return ws * exp(-dot(d, d) * BILAT_K);
+}
+
+// Universal scene-safe TikTok-inspired grade: neutral whites, rich warm textures, skin protection, deep blacks.
+vec3 vividGrade(vec3 c, float blackPt) {
+    c = clamp(c, 0.0, 1.0);
+
+    // S-curve anchored at 0 and 1: deeper shadows, zero lift.
+    vec3 s = c * c * (3.0 - 2.0 * c);
+    c = mix(c, s, 0.16);
+
+    float y = dot(c, LUMA);
+    float mx = max(c.r, max(c.g, c.b));
+    float mn = min(c.r, min(c.g, c.b));
+    float chroma = mx - mn;
+
+    // Clean ceramic/paper whites: pull off-white casts toward pure neutral.
+    float hiMask = smoothstep(0.62, 0.90, y);
+    float nearNeutral = 1.0 - smoothstep(0.035, 0.14, chroma);
+    c = mix(c, vec3(y), hiMask * nearNeutral * 0.68);
+
+    y = dot(c, LUMA);
+    mx = max(c.r, max(c.g, c.b));
+    mn = min(c.r, min(c.g, c.b));
+    chroma = mx - mn;
+
+    // Skin-tone protection in BT.709 YCbCr.
+    float cb = dot(c, vec3(-0.1146, -0.3854,  0.5000));
+    float cr = dot(c, vec3( 0.5000, -0.4542, -0.0458));
+    float skin = boxStep(cb, -0.20, -0.01, 0.04) * boxStep(cr, 0.03, 0.17, 0.035)
+               * smoothstep(0.0, 0.03, c.r - c.g)
+               * smoothstep(-0.03, 0.03, c.g - c.b)
+               * smoothstep(0.10, 0.25, y);
+
+    // Warm non-skin textures (coffee, crema, wood, food).
+    float warm = step(c.g, c.r) * step(c.b, c.g);
+    float warmMask = warm * smoothstep(0.10, 0.28, chroma)
+                   * (1.0 - smoothstep(0.55, 0.85, y)) * (1.0 - 0.85 * skin);
+
+    float lumAd = smoothstep(0.04, 0.25, y) * (1.0 - 0.60 * smoothstep(0.85, 1.0, y));
+    float vib = 0.23 * (1.0 - smoothstep(0.18, 0.65, chroma)) * lumAd * (1.0 - 0.80 * skin);
+    float sat = 1.0 + vib + 0.08 * warmMask;
+
+    vec3 dv = c - vec3(y);
+    vec3 lim = vec3(1.0e4);
+    if (dv.r > 1e-5) lim.r = (1.0 - y) / dv.r; else if (dv.r < -1e-5) lim.r = -y / dv.r;
+    if (dv.g > 1e-5) lim.g = (1.0 - y) / dv.g; else if (dv.g < -1e-5) lim.g = -y / dv.g;
+    if (dv.b > 1e-5) lim.b = (1.0 - y) / dv.b; else if (dv.b < -1e-5) lim.b = -y / dv.b;
+    sat = max(1.0, min(sat, min(lim.r, min(lim.g, lim.b))));
+
+    c = vec3(y) + dv * sat;
+    c = max(c - vec3(blackPt), vec3(0.0)) / (1.0 - blackPt);
+    float ll = dot(c, LUMA);
+    c *= mix(0.97, 1.0, smoothstep(0.0, 0.20, ll));
+    return clamp(c, 0.0, 1.0);
 }
 
 void main() {
-    vec3 cC  = S( 0.0,  0.0);
-    vec3 cL  = S(-1.0,  0.0);
-    vec3 cR  = S( 1.0,  0.0);
-    vec3 cU  = S( 0.0, -1.0);
-    vec3 cD  = S( 0.0,  1.0);
-    vec3 cUL = S(-1.0, -1.0);
-    vec3 cUR = S( 1.0, -1.0);
-    vec3 cDL = S(-1.0,  1.0);
-    vec3 cDR = S( 1.0,  1.0);
+    vec3 c0  = S( 0.0,  0.0);
+    vec3 cN  = S( 0.0, -1.0);
+    vec3 cS  = S( 0.0,  1.0);
+    vec3 cE  = S( 1.0,  0.0);
+    vec3 cW  = S(-1.0,  0.0);
+    vec3 cNW = S(-1.0, -1.0);
+    vec3 cNE = S( 1.0, -1.0);
+    vec3 cSW = S(-1.0,  1.0);
+    vec3 cSE = S( 1.0,  1.0);
 
-    float lC  = dot(cC,  LUMA);
-    float lL  = dot(cL,  LUMA);
-    float lR  = dot(cR,  LUMA);
-    float lU  = dot(cU,  LUMA);
-    float lD  = dot(cD,  LUMA);
-    float lUL = dot(cUL, LUMA);
-    float lUR = dot(cUR, LUMA);
-    float lDL = dot(cDL, LUMA);
-    float lDR = dot(cDR, LUMA);
+    float y0  = dot(c0,  LUMA);
+    float yN  = dot(cN,  LUMA);
+    float yS  = dot(cS,  LUMA);
+    float yE  = dot(cE,  LUMA);
+    float yW  = dot(cW,  LUMA);
+    float yNW = dot(cNW, LUMA);
+    float yNE = dot(cNE, LUMA);
+    float ySW = dot(cSW, LUMA);
+    float ySE = dot(cSE, LUMA);
 
-    float minL = min(lC, min(min(lL, lR), min(lU, lD)));
-    minL = min(minL, min(min(lUL, lUR), min(lDL, lDR)));
-    float maxL = max(lC, max(max(lL, lR), max(lU, lD)));
-    maxL = max(maxL, max(max(lUL, lUR), max(lDL, lDR)));
-    float rng = maxL - minL;
+    float lmn = min(y0, min(min4(yN, yS, yE, yW), min4(yNW, yNE, ySW, ySE)));
+    float lmx = max(y0, max(max4(yN, yS, yE, yW), max4(yNW, yNE, ySW, ySE)));
+    float range = lmx - lmn;
 
-    // NATURAL mode: light CAS sharpening only
+    float flatDenoise = 1.0 - smoothstep(0.015, 0.045, range);
+    float sharpGate   = smoothstep(0.010, 0.040, range);
+
+    // NATURAL mode: light optical CAS only
     if (uColorMode == 0) {
-        float amp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 0.001), 0.0, 1.0));
-        float wgt = amp * (-1.0 / mix(8.0, 5.0, 0.35));
-        float cas = (lC + wgt * (lU + lD + lR + lL)) / (1.0 + 4.0 * wgt);
-        float sharpGate = smoothstep(0.012, 0.045, rng);
-        float d = clamp(cas - lC, -0.06, 0.06) * sharpGate;
-        float yT = clamp(lC + d, minL - 0.005, maxL + 0.005);
-        gl_FragColor = vec4(clamp(cC + vec3(yT - lC), 0.0, 1.0), 1.0);
+        float cas = casLuma(y0, yN, yS, yE, yW, lmn, lmx, 0.35);
+        float d = clamp(cas - y0, -0.06, 0.06);
+        float yT = clamp(y0 + d * sharpGate, lmn - 0.005, lmx + 0.005);
+        gl_FragColor = vec4(clamp(c0 + vec3(yT - y0), 0.0, 1.0), 1.0);
         return;
     }
 
-    // 1) Very light flat-area denoise (0.08 keeps optical texture natural)
-    float flatM = 1.0 - smoothstep(0.015, 0.055, rng);
-    float sigR = 0.012 + 0.05 * LUMA_DENOISE;
-    float inv = 1.0 / (2.0 * sigR * sigR);
-    vec3 acc = cC;
-    float ws = 1.0;
-    bil(cL,  lL,  lC, 0.6065, inv, acc, ws);
-    bil(cR,  lR,  lC, 0.6065, inv, acc, ws);
-    bil(cU,  lU,  lC, 0.6065, inv, acc, ws);
-    bil(cD,  lD,  lC, 0.6065, inv, acc, ws);
-    bil(cUL, lUL, lC, 0.3679, inv, acc, ws);
-    bil(cUR, lUR, lC, 0.3679, inv, acc, ws);
-    bil(cDL, lDL, lC, 0.3679, inv, acc, ws);
-    bil(cDR, lDR, lC, 0.3679, inv, acc, ws);
-    vec3 rgbD = mix(cC, acc / ws, flatM * min(LUMA_DENOISE * 4.0, 1.0));
-    float Lb = dot(rgbD, LUMA);
+    // 1) Very light flat-area denoise (0.08 keeps optical micro-texture crisp, zero plastic look)
+    float denoiseAmt = (uTargetMode == 1) ? 0.05 : 0.10;
+    float wC = 1.5;
+    float wA = bw(c0, cN, 1.0) + bw(c0, cS, 1.0) + bw(c0, cE, 1.0) + bw(c0, cW, 1.0);
+    float wB = bw(c0, cNW, 0.7) + bw(c0, cNE, 0.7) + bw(c0, cSW, 0.7) + bw(c0, cSE, 0.7);
+    vec3 acc = c0 * wC
+      + cN  * bw(c0, cN, 1.0)  + cS  * bw(c0, cS, 1.0)
+      + cE  * bw(c0, cE, 1.0)  + cW  * bw(c0, cW, 1.0)
+      + cNW * bw(c0, cNW, 0.7) + cNE * bw(c0, cNE, 0.7)
+      + cSW * bw(c0, cSW, 0.7) + cSE * bw(c0, cSE, 0.7);
+    vec3 bilat = acc / (wC + wA + wB);
+    vec3 base = mix(c0, bilat, flatDenoise * denoiseAmt);
+    float yB = dot(base, LUMA);
 
-    // 2) Skin mask in BT.709 YCbCr (protects faces from over-sharpening and saturation)
-    float cb0 = dot(cC, vec3(-0.1146, -0.3854,  0.5000));
-    float cr0 = dot(cC, vec3( 0.5000, -0.4542, -0.0458));
+    // Skin protection for sharpening
+    float cb0 = dot(c0, vec3(-0.1146, -0.3854,  0.5000));
+    float cr0 = dot(c0, vec3( 0.5000, -0.4542, -0.0458));
     float skin0 = boxStep(cb0, -0.20, -0.01, 0.04) * boxStep(cr0, 0.03, 0.17, 0.035)
-                * smoothstep(0.0, 0.03, cC.r - cC.g)
-                * smoothstep(-0.03, 0.03, cC.g - cC.b)
-                * smoothstep(0.10, 0.25, lC);
+                * smoothstep(0.0, 0.03, c0.r - c0.g)
+                * smoothstep(-0.03, 0.03, c0.g - c0.b)
+                * smoothstep(0.10, 0.25, y0);
 
-    // 3) Structure tensor directional edge tightening + tangent anti-aliasing
-    float gx1 = ((lU + lC) - (lUL + lL)) * 0.5;
-    float gy1 = ((lL + lC) - (lUL + lU)) * 0.5;
-    float gx2 = ((lUR + lR) - (lU + lC)) * 0.5;
-    float gy2 = ((lC + lR) - (lU + lUR)) * 0.5;
-    float gx3 = ((lC + lD) - (lL + lDL)) * 0.5;
-    float gy3 = ((lDL + lD) - (lL + lC)) * 0.5;
-    float gx4 = ((lR + lDR) - (lC + lD)) * 0.5;
-    float gy4 = ((lD + lDR) - (lC + lR)) * 0.5;
+    // 2) Fine band (1.0 texel CAS)
+    float casSharp = (uTargetMode == 1) ? 0.42 : 0.78;
+    float casY = casLuma(yB, yN, yS, yE, yW, min(lmn, yB), max(lmx, yB), casSharp);
+    float dFine = casY - yB;
 
-    float Jxx = 0.25 * (gx1 * gx1 + gx2 * gx2 + gx3 * gx3 + gx4 * gx4);
-    float Jyy = 0.25 * (gy1 * gy1 + gy2 * gy2 + gy3 * gy3 + gy4 * gy4);
-    float Jxy = 0.25 * (gx1 * gy1 + gx2 * gy2 + gx3 * gy3 + gx4 * gy4);
+    // 3) Mid band (1.85 texel FSR RCAS)
+    float yRN = LS( 0.0, -1.85);
+    float yRS = LS( 0.0,  1.85);
+    float yRE = LS( 1.85,  0.0);
+    float yRW = LS(-1.85,  0.0);
+    float rcasSharp = (uTargetMode == 1) ? 0.45 : 0.70;
+    float rcasY = rcasLuma(yB, yRN, yRW, yRE, yRS, rcasSharp);
+    float dRcas = rcasY - yB;
 
-    float tr = Jxx + Jyy;
-    float disc = sqrt(max((Jxx - Jyy) * (Jxx - Jyy) + 4.0 * Jxy * Jxy, 0.0));
-    float coh = disc / (tr + 1.0e-7);
-    float E = sqrt(tr);
-
-    float useX = step(Jyy, Jxx);
-    vec2 vDir = mix(vec2(2.0 * Jxy, Jyy - Jxx + disc), vec2(Jxx - Jyy + disc, 2.0 * Jxy), useX);
-    float vl = dot(vDir, vDir);
-    vDir = mix(vec2(1.0, 0.0), vDir * inversesqrt(max(vl, 1.0e-12)), step(1.0e-12, vl));
-    vec2 tDir = vec2(-vDir.y, vDir.x);
-
-    float sigma = SIGMA0 * mix(DARK_MUL, 1.0, smoothstep(0.03, 0.45, Lb));
-    float gSnr = smoothstep(SNR_LO, SNR_HI, E / sigma);
-    float gCoh = smoothstep(COH_LO, COH_HI, coh);
-
-    float lm = LS(-vDir);
-    float lp = LS(vDir);
-    float lapA = lm + lp - 2.0 * lC;
-    float TA = CORE_SIG * sigma;
-    float wA = (lapA * lapA) / (lapA * lapA + TA * TA + 1.0e-9);
-    float dDir = -DIR_BETA * lapA * wA * gSnr * gCoh * (1.0 - 0.30 * skin0);
-
-    float ltA = LS(-tDir);
-    float ltB = LS(tDir);
-    float baseT = 0.25 * (ltA + ltB) + 0.5 * lC;
-    float dTan = (baseT - lC) * DIR_TAN * gSnr * gCoh;
-
-    // 4) 3-Band Multi-Scale Local Laplacian Remap
-    float G1 = 0.2041 * lC
-             + 0.1239 * (lL + lR + lU + lD)
-             + 0.0751 * (lUL + lUR + lDL + lDR);
-
-    float B2 = 0.25 * lC
-             + 0.125  * (LS(vec2(-R_MID, 0.0)) + LS(vec2(R_MID, 0.0)) + LS(vec2(0.0, -R_MID)) + LS(vec2(0.0, R_MID)))
-             + 0.0625 * (LS(vec2(-R_MID, -R_MID)) + LS(vec2(R_MID, -R_MID)) + LS(vec2(-R_MID, R_MID)) + LS(vec2(R_MID, R_MID)));
+    // 4) Structural DoG band (3.5 texel) + FBO Broad 3D Local Laplacian (uHalf - uQuarter)
+    float r = 3.5;
+    float rd = 3.5 * 0.70710678;
+    float yM0 = LS( 0.0, -r);
+    float yM1 = LS( 0.0,  r);
+    float yM2 = LS( r,  0.0);
+    float yM3 = LS(-r,  0.0);
+    float yM4 = LS(-rd, -rd);
+    float yM5 = LS( rd, -rd);
+    float yM6 = LS(-rd,  rd);
+    float yM7 = LS( rd,  rd);
+    float blur = (yB * 2.0 + yM0 + yM1 + yM2 + yM3 + yM4 + yM5 + yM6 + yM7) / 10.0;
+    float dog = yB - blur;
 
     vec4 hS = texture2D(uHalf, vTexCoord);
     float Ql = texture2D(uQuarter, vTexCoord).a;
+    float dBroad = hS.a - Ql;
 
-    float d1 = Lb - G1;
-    float d2 = G1 - B2;
-    float d3 = hS.a - Ql;
+    // Edge-aware broad damping so large edges never form halos while smooth 3D surfaces pop
+    float broadEdge = smoothstep(0.08, 0.28, max(range, abs(dBroad) * 2.2));
+    float midMask   = smoothstep(0.08, 0.30, yB) * (1.0 - smoothstep(0.82, 0.97, yB));
+    float gleamMask = smoothstep(0.50, 0.64, yB) * (1.0 - smoothstep(0.84, 0.94, yB));
 
-    float edge = smoothstep(0.10, 0.32, max(rng, abs(d3) * 2.5));
-    float bo1 = FINE_BOOST  * (1.0 - 0.35 * edge) * (1.0 - 0.35 * skin0);
-    float bo2 = MID_BOOST   * (1.0 - 0.60 * edge) * (1.0 - 0.20 * skin0);
-    float bo3 = BROAD_BOOST * (1.0 - 0.90 * edge);
+    float kFine   = (uTargetMode == 1) ? 0.40 : 0.68;
+    float kRcas   = (uTargetMode == 1) ? 0.42 : 0.78;
+    float kDog    = (uTargetMode == 1) ? 0.35 : 0.55;
+    float kBroad  = (uTargetMode == 1) ? 0.45 : 0.35;
+    float gPos    = (uTargetMode == 1) ? 0.25 : 0.42;
+    float gLift   = (uTargetMode == 1) ? 0.006 : 0.010;
+    float ovr     = (uTargetMode == 1) ? 0.008 : 0.011;
 
-    float dl1 = remapBand(d1, S_FINE,  bo1, 0.90, 1.00) - d1;
-    float dl2 = remapBand(d2, S_MID,   bo2, 0.70, 0.92) - d2;
-    float dl3 = remapBand(d3, S_BROAD, bo3, 0.55, 0.85) - d3;
+    float dGleam = max(dog, 0.0) * gPos * gleamMask * (1.0 - skin0);
+    float dBroadTerm = dBroad * kBroad * (1.0 - 0.85 * broadEdge) * midMask;
 
-    float gleamMask = smoothstep(0.50, 0.64, Lb) * (1.0 - smoothstep(0.84, 0.95, Lb));
-    float dGleam = max(d2 + 0.5 * d3, 0.0) * GLEAM_GAIN * gleamMask * (1.0 - skin0);
+    float dTot = (dFine * kFine * (1.0 - 0.30 * skin0)
+                + dRcas * kRcas * (1.0 - 0.20 * skin0)
+                + dog * kDog * midMask
+                + dGleam) * sharpGate + dBroadTerm;
 
-    float dL = dl1 + dl2 + dl3 + dDir + dTan + dGleam;
+    // Asymmetric halo guard: tighter on positive bright side at sharp edges
+    float maxPos = mix(0.18, 0.10, broadEdge);
+    dTot = clamp(dTot, -0.20, maxPos);
 
-    // Halo guards: smooth cap + shadow/highlight gates + local range limiter
-    float capHi = mix(0.12, 0.032, edge);
-    float capLo = mix(0.14, 0.065, edge);
-    dL = smoothCap(dL, mix(capLo, capHi, step(0.0, dL)));
+    float gmn = min(lmn, min(min4(yRN, yRS, yRE, yRW), min(min4(yM0, yM1, yM2, yM3), min4(yM4, yM5, yM6, yM7))));
+    float gmx = max(lmx, max(max4(yRN, yRS, yRE, yRW), max(max4(yM0, yM1, yM2, yM3), max4(yM4, yM5, yM6, yM7))));
+    float yOut = clamp(yB + dTot, gmn - ovr, gmx + ovr);
+    float dGleamLift = gLift * gleamMask * sharpGate * (1.0 - skin0);
 
-    float shadowGate = smoothstep(0.03, 0.20, Lb);
-    dL = mix(dL * shadowGate, dL, step(dL, 0.0));
-
-    float hiGate = 1.0 - 0.85 * smoothstep(0.85, 1.0, Lb);
-    dL = mix(dL, dL * hiGate, step(0.0, dL));
-
-    float Lnew = Lb + dL;
-    Lnew = min(Lnew, maxL + mix(0.075, 0.015, edge));
-    Lnew = max(Lnew, minL - mix(0.075, 0.020, edge));
-    float dLf = Lnew - Lb + GLEAM_LIFT * gleamMask * (1.0 - flatM) * (1.0 - skin0);
-
-    // 5) Chroma denoise guided by half-res color + neutral white cleanup
-    vec3 cChroma = rgbD - vec3(Lb);
+    // Subtle half-res chroma cleanup on flat areas only
+    vec3 cChroma = base - vec3(yB);
     vec3 hChroma = hS.rgb - vec3(hS.a);
-    float cGate = flatM * (1.0 - smoothstep(0.03, 0.10, length(cChroma - hChroma)));
-    vec3 chroma = mix(cChroma, hChroma, cGate * CHROMA_DENOISE);
+    float cGate = flatDenoise * (1.0 - smoothstep(0.03, 0.10, length(cChroma - hChroma)));
+    vec3 chroma = mix(cChroma, hChroma, cGate * 0.40);
 
-    float Lf = clamp(Lb + dLf, 0.0, 1.0);
-    float hiM = smoothstep(0.76, 0.96, Lf);
-    chroma *= 1.0 - HI_CLEAN * 0.75 * hiM;
+    vec3 col = clamp(vec3(yOut + dGleamLift) + chroma, 0.0, 1.0);
 
-    vec3 rgb = clamp(vec3(Lf) + chroma, 0.0, 1.0);
+    // 5) Universal scene-safe grade
+    float blackPt = (uTargetMode == 1) ? 0.008 : 0.010;
+    col = vividGrade(col, blackPt);
 
-    // 6) Skin-protected vibrance + warm non-skin texture pop
-    float lum = dot(rgb, LUMA);
-    float mx = max(rgb.r, max(rgb.g, rgb.b));
-    float mn = min(rgb.r, min(rgb.g, rgb.b));
-    float sat = mx - mn;
-
-    float cb = dot(rgb, vec3(-0.1146, -0.3854,  0.5000));
-    float cr = dot(rgb, vec3( 0.5000, -0.4542, -0.0458));
-    float skin = boxStep(cb, -0.20, -0.01, 0.04) * boxStep(cr, 0.03, 0.17, 0.035)
-               * smoothstep(0.0, 0.03, rgb.r - rgb.g)
-               * smoothstep(-0.03, 0.03, rgb.g - rgb.b)
-               * smoothstep(0.10, 0.25, lum);
-
-    float warm = step(rgb.g, rgb.r) * step(rgb.b, rgb.g);
-    float warmMask = warm * smoothstep(0.10, 0.28, sat)
-                   * (1.0 - smoothstep(0.55, 0.85, lum)) * (1.0 - 0.85 * skin);
-
-    float vib = VIBRANCE
-              * (1.0 - smoothstep(0.18, 0.70, sat))
-              * (1.0 - SKIN_PROTECT * skin)
-              * (1.0 - hiM)
-              * smoothstep(0.04, 0.16, lum)
-              + 0.06 * warmMask;
-
-    // Clip guard so vibrant colors never clip channels
-    vec3 dv = rgb - vec3(lum);
-    float satMul = 1.0 + vib;
-    vec3 lim = vec3(1.0e4);
-    if (dv.r > 1e-5) lim.r = (1.0 - lum) / dv.r; else if (dv.r < -1e-5) lim.r = -lum / dv.r;
-    if (dv.g > 1e-5) lim.g = (1.0 - lum) / dv.g; else if (dv.g < -1e-5) lim.g = -lum / dv.g;
-    if (dv.b > 1e-5) lim.b = (1.0 - lum) / dv.b; else if (dv.b < -1e-5) lim.b = -lum / dv.b;
-    satMul = max(1.0, min(satMul, min(lim.r, min(lim.g, lim.b))));
-    rgb = clamp(vec3(lum) + dv * satMul, 0.0, 1.0);
-
-    // 7) Deep blacks, zero shadow lift
-    rgb = max(rgb - vec3(BLACK_POINT), vec3(0.0)) / (1.0 - BLACK_POINT);
-    float ll = dot(rgb, LUMA);
-    rgb *= mix(0.97, 1.0, smoothstep(0.0, 0.20, ll));
-
-    // 8) Ultra-low temporal blend on static flat pixels only
+    // 6) Ultra-low temporal blend on static flat pixels only
     if (uHasPrev > 0) {
         vec3 prev = texture2D(uPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
-        vec3 ad = abs(prev - rgb);
+        vec3 ad = abs(prev - col);
         float dMax = max(ad.r, max(ad.g, ad.b));
         float motion = smoothstep(0.012, 0.05, dMax);
-        float tBlend = T_MAX * flatM * (1.0 - motion);
-        rgb = mix(rgb, prev, tBlend);
+        float tMax = (uTargetMode == 1) ? 0.04 : 0.06;
+        float t = tMax * flatDenoise * (1.0 - motion);
+        col = mix(col, prev, t);
     }
 
-    // 9) Tiny static dither against 8-bit HEVC banding
+    // 7) Tiny static dither against 8-bit HEVC banding
     float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-    rgb += (h - 0.5) * (0.8 / 255.0);
+    col += (h - 0.5) * (0.8 / 255.0);
 
-    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
 
@@ -1453,7 +1421,6 @@ private class TranscodeSession(
     private var pingIdx = 0
     private var hasPrevFrame = false
 
-    // Pass 0 uniforms (PRE_SDR)
     private var pPositionLoc = 0
     private var pTexCoordLoc = 0
     private var pMvpLoc = 0
@@ -1465,13 +1432,11 @@ private class TranscodeSession(
     private var pUvMinLoc = 0
     private var pUvMaxLoc = 0
 
-    // Pass 1 uniforms (PYRAMID_DOWN)
     private var dPositionLoc = 0
     private var dTexCoordLoc = 0
     private var dSrcLoc = 0
     private var dSrcTexelLoc = 0
 
-    // Pass 2 uniforms (CLARITY)
     private var cPositionLoc = 0
     private var cTexCoordLoc = 0
     private var cFullLoc = 0
@@ -1482,8 +1447,8 @@ private class TranscodeSession(
     private var cTexelLoc = 0
     private var cInvOutSizeLoc = 0
     private var cColorModeLoc = 0
+    private var cTargetModeLoc = 0
 
-    // Blit uniforms
     private var bPositionLoc = 0
     private var bTexCoordLoc = 0
     private var bTexLoc = 0
@@ -1591,16 +1556,20 @@ private class TranscodeSession(
         val displayWidth = if (swap) codedHeight else codedWidth
         val displayHeight = if (swap) codedWidth else codedHeight
 
+        val isStory4k = options.outputTarget == OutputTarget.STORY_4K
+        val maxLong = if (isStory4k) 3840f else 1920f
+        val maxShort = if (isStory4k) 2160f else 1080f
+
         if (displayWidth > displayHeight) {
-            val scale = minOf(1f, 1920f / displayWidth.toFloat(), 1080f / displayHeight.toFloat())
+            val scale = minOf(1f, maxLong / displayWidth.toFloat(), maxShort / displayHeight.toFloat())
             outWidth = roundTo8((displayWidth * scale).roundToInt())
             outHeight = roundTo8((displayHeight * scale).roundToInt())
         } else if (displayHeight > displayWidth) {
-            val scale = minOf(1f, 1080f / displayWidth.toFloat(), 1920f / displayHeight.toFloat())
+            val scale = minOf(1f, maxShort / displayWidth.toFloat(), maxLong / displayHeight.toFloat())
             outWidth = roundTo8((displayWidth * scale).roundToInt())
             outHeight = roundTo8((displayHeight * scale).roundToInt())
         } else {
-            val side = roundTo8(minOf(displayWidth, 1080))
+            val side = roundTo8(minOf(displayWidth, maxShort.toInt()))
             outWidth = side
             outHeight = side
         }
@@ -1621,7 +1590,11 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
-        bitRate = if (outFps == 60) 16_000_000 else 11_000_000
+        bitRate = if (isStory4k && maxOf(outWidth, outHeight) > 2200) {
+            if (outFps == 60) 40_000_000 else 25_000_000
+        } else {
+            if (outFps == 60) 16_000_000 else 11_000_000
+        }
     }
 
     private fun prepareAudio() {
@@ -1659,8 +1632,9 @@ private class TranscodeSession(
     private fun createOutput() {
         val now = System.currentTimeMillis()
         val resolver = context.contentResolver
+        val prefix = if (options.outputTarget == OutputTarget.STORY_4K) "SnapHD_Story4K" else "SnapHD"
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "SnapHD_$now.mp4")
+            put(MediaStore.Video.Media.DISPLAY_NAME, "${prefix}_$now.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.DATE_TAKEN, now)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1760,20 +1734,21 @@ private class TranscodeSession(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
             )
+            val is4k = maxOf(outWidth, outHeight) > 2200
             if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
                 f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
-                val level = if (outFps >= 60) {
-                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
-                } else {
-                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
+                val level = when {
+                    is4k -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                    outFps >= 60 -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
+                    else -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
                 }
                 f.setInteger(MediaFormat.KEY_LEVEL, level)
             } else {
                 f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-                val level = if (outFps >= 60) {
-                    MediaCodecInfo.CodecProfileLevel.AVCLevel42
-                } else {
-                    MediaCodecInfo.CodecProfileLevel.AVCLevel41
+                val level = when {
+                    is4k -> MediaCodecInfo.CodecProfileLevel.AVCLevel52
+                    outFps >= 60 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+                    else -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
                 }
                 f.setInteger(MediaFormat.KEY_LEVEL, level)
             }
@@ -1964,6 +1939,7 @@ private class TranscodeSession(
         cTexelLoc = GLES20.glGetUniformLocation(clarityProgram, "uTexel")
         cInvOutSizeLoc = GLES20.glGetUniformLocation(clarityProgram, "uInvOutSize")
         cColorModeLoc = GLES20.glGetUniformLocation(clarityProgram, "uColorMode")
+        cTargetModeLoc = GLES20.glGetUniformLocation(clarityProgram, "uTargetMode")
 
         blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
         bPositionLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
@@ -2063,7 +2039,7 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
         if (options.colorPreset.glMode != 0) {
-            // Pass 1a: full -> half (540x960)
+            // Pass 1a: full -> half
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, halfFbo)
             GLES20.glViewport(0, 0, halfWidth, halfHeight)
             GLES20.glUseProgram(downProgram)
@@ -2073,7 +2049,7 @@ private class TranscodeSession(
             GLES20.glUniform2f(dSrcTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
             drawQuad(dPositionLoc, dTexCoordLoc)
 
-            // Pass 1b: half -> quarter (270x480)
+            // Pass 1b: half -> quarter
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, quarterFbo)
             GLES20.glViewport(0, 0, quarterWidth, quarterHeight)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, halfTex)
@@ -2082,7 +2058,7 @@ private class TranscodeSession(
             drawQuad(dPositionLoc, dTexCoordLoc)
         }
 
-        // Pass 2: 3-band Local Laplacian + directional edge tightening -> pingFbos[pingIdx]
+        // Pass 2: Hybrid v5 clarity + grade -> pingFbos[pingIdx]
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[pingIdx])
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(clarityProgram)
@@ -2103,6 +2079,7 @@ private class TranscodeSession(
         GLES20.glUniform2f(cTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
         GLES20.glUniform2f(cInvOutSizeLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
         GLES20.glUniform1i(cColorModeLoc, options.colorPreset.glMode)
+        GLES20.glUniform1i(cTargetModeLoc, options.outputTarget.glTarget)
         drawQuad(cPositionLoc, cTexCoordLoc)
 
         for (u in 3 downTo 0) {
