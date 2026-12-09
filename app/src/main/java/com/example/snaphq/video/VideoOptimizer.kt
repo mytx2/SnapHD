@@ -780,7 +780,7 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 4: Final R0 Reconstruct + Midtone Micro-Contrast + Uchimura Filmic + OKLab/HK 3D Depth (RGBA16F).
+// Pass 4: Final R0 Reconstruct + Smart Midtone Micro-Contrast + Highlight-Safe Shoulder + OKLab Vibrancy (RGBA16F).
 private val CLARITY_GRADE_SHADER = """
 #version 300 es
 precision highp float;
@@ -826,29 +826,12 @@ vec3 sgnCbrt(vec3 v) {
     return sign(v) * pow(abs(v), vec3(1.0 / 3.0));
 }
 
-vec3 uchimuraFilmic(vec3 x) {
-    const float P = 1.0;
-    const float a = 1.12;
-    const float m = 0.20;
-    const float l = 0.42;
-    const float c = 1.32;
-    const float b = 0.0;
-
-    float l0 = ((P - m) * l) / a;
-    float S0 = m + l0;
-    float S1 = m + a * l0;
-    float C2 = (a * P) / (P - S1);
-    float CP = -C2 / P;
-
-    vec3 w0 = vec3(1.0) - smoothstep(0.0, m, x);
-    vec3 w2 = step(vec3(m + l0), x);
-    vec3 w1 = vec3(1.0) - w0 - w2;
-
-    vec3 T = m * pow(max(x / m, vec3(0.0)), vec3(c)) + b;
-    vec3 S = P - (P - S1) * exp(CP * (x - S0));
-    vec3 L = m + a * (x - m);
-
-    return T * w0 + L * w1 + S * w2;
+vec3 smartHighlightShoulder(vec3 x) {
+    // Keep shadows & midtones 1:1 natural (zero shadow crush, zero harsh S-curve),
+    // and apply smooth exponential highlight protection above 0.78 linear.
+    vec3 hi = clamp((x - 0.78) / 0.22, 0.0, 1.0);
+    vec3 shoulder = 0.78 + 0.22 * (1.0 - exp(-1.6 * hi)) / (1.0 - exp(-1.6));
+    return mix(x, shoulder, step(vec3(0.78), x));
 }
 
 vec3 linearToOKLab(vec3 c) {
@@ -922,19 +905,20 @@ void main() {
     float detail = (lumaC - lumaBlur) * midMask * uMicroContrast;
     rgb *= max(0.0, (lumaC + detail) / max(lumaC, 1e-5));
 
-    // Filmic Toe & Shoulder
-    rgb = uchimuraFilmic(rgb);
+    // Highlight-Safe Soft Shoulder (preserves natural contrast & shadows)
+    rgb = smartHighlightShoulder(rgb);
 
-    // Perceptual OKLab + HK + Skin Protection + 4:2:0 Gamut Compression
+    // Smart Perceptual OKLab Vibrancy + Skin/Luma Protection + 4:2:0 Gamut Compression
     vec3 lab = linearToOKLab(rgb);
     float C = length(lab.yz);
     float h = atan(lab.z, lab.y);
-    float neutralMask = smoothstep(0.010, 0.040, C);
+    float neutralMask = smoothstep(0.015, 0.050, C);
 
     float dHue = atan(sin(h - 0.75), cos(h - 0.75));
-    float skinProtect = 1.0 - 0.75 * exp(-(dHue * dHue) / (2.0 * 0.35 * 0.35));
+    float skinProtect = 1.0 - 0.80 * exp(-(dHue * dHue) / (2.0 * 0.35 * 0.35));
+    float lumaMaskVib = smoothstep(0.15, 0.35, lab.x) * smoothstep(0.95, 0.75, lab.x);
 
-    float vibGain = uVibrancy * neutralMask * skinProtect * (1.0 - smoothstep(0.05, 0.25, C));
+    float vibGain = uVibrancy * neutralMask * skinProtect * lumaMaskVib * (1.0 - smoothstep(0.03, 0.14, C));
     float C_new = C * (1.0 + vibGain);
 
     float fHK = 0.122 * abs(sin(0.5 * (h - 1.5707963))) - 0.109;
@@ -2505,7 +2489,7 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g1Tex)
         GLES20.glUniform1i(recG1Loc, 3)
-        GLES20.glUniform1f(recGainLoc, 0.24f)
+        GLES20.glUniform1f(recGainLoc, 0.18f)
         GLES20.glUniform1f(recSigmaLoc, 0.10f)
         GLES20.glUniform1f(recSaoLamLoc, 0.0f)
         GLES20.glUniform1f(recSaoTauLoc, 0.035f)
@@ -2520,13 +2504,13 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, l1Tex)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, r2Tex)
-        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.45f else 0.36f)
+        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.34f else 0.26f)
         GLES20.glUniform1f(recSigmaLoc, 0.08f)
-        GLES20.glUniform1f(recSaoLamLoc, if (isStreak) 0.18f else 0.06f)
+        GLES20.glUniform1f(recSaoLamLoc, if (isStreak) 0.14f else 0.05f)
         GLES30.glUniform1i(recLevelLoc, 1)
         drawQuad(recPosLoc, recTexLoc)
 
-        // Pass 4: R0 Reconstruct + Midtone Micro-Contrast + Uchimura Filmic + OKLab/HK -> workFbo
+        // Pass 4: R0 Reconstruct + Smart Micro-Contrast + Highlight Shoulder + OKLab Vibrancy -> workFbo
         bindTargetFbo(workFbo, outWidth, outHeight)
         GLES20.glUseProgram(clarityGradeProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -2536,13 +2520,13 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, r1Tex)
         GLES20.glUniform1i(cgR1Loc, 1)
         GLES20.glUniform2f(cgTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
-        GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.10f else 0.16f)
+        GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.08f else 0.12f)
         GLES20.glUniform1f(cgSigma0Loc, 0.04f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.40f else 0.32f)
-        GLES20.glUniform1f(cgVibLoc, 0.36f)
-        GLES20.glUniform1f(cgHkLoc, 0.14f)
-        GLES20.glUniform1f(cgSplitLoc, 0.50f)
+        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.16f else 0.12f)
+        GLES20.glUniform1f(cgVibLoc, 0.14f)
+        GLES20.glUniform1f(cgHkLoc, 0.0f)
+        GLES20.glUniform1f(cgSplitLoc, 0.0f)
         drawQuad(cgPosLoc, cgTexLoc)
 
         // Pass 5: 3x3 Patch SSIM + YCoCg Variance Clipping Temporal Stabilizer -> pingFbos[pingIdx]
