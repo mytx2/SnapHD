@@ -1,5 +1,4 @@
 package com.example.snaphq.video
-
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ContentValues
@@ -30,6 +29,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.util.Log
 import android.view.Surface
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -448,7 +448,7 @@ void main() {
 """.trimIndent()
 
 // NOTE: keep all GLSL shaders ASCII-only (including comments) to avoid driver compile issues.
-// Pass 0: External OES -> clean 2x2 downsample (for 4K -> 1080p) + HDR->SDR BT.709 into upright 2D FBO.
+// Pass 0: External OES -> 2x2 downsample (for 4K->1080p) + C2 Highlight Roll-off HDR->SDR BT.709.
 private val PRE_SDR_FRAGMENT_SHADER = """
 #extension GL_OES_EGL_image_external : require
 precision highp float;
@@ -461,6 +461,7 @@ uniform float uDownRatio;
 uniform vec2 uUvMin;
 uniform vec2 uUvMax;
 
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 const mat3 BT2020_TO_709 = mat3(
    1.6605, -0.1246, -0.0182,
   -0.5876,  1.1329, -0.1006,
@@ -473,7 +474,7 @@ vec3 linearToDisplay(vec3 c) {
     return mix(hi, lo, step(c, vec3(0.0031308)));
 }
 
-vec3 pqToLinear(vec3 e) {
+vec3 pqToLinear709(vec3 e) {
     const float m1 = 0.1593017578125;
     const float m2 = 78.84375;
     const float c1 = 0.8359375;
@@ -482,59 +483,112 @@ vec3 pqToLinear(vec3 e) {
     vec3 p = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
     vec3 num = max(p - vec3(c1), vec3(0.0));
     vec3 den = max(vec3(c2) - c3 * p, vec3(1e-5));
-    return pow(num / den, vec3(1.0 / m1));
+    vec3 nits = 10000.0 * pow(num / den, vec3(1.0 / m1));
+    return max(BT2020_TO_709 * (nits / 203.0), vec3(0.0));
 }
 
-vec3 hlgToScene(vec3 e) {
+vec3 hlgToLinear709(vec3 e) {
     const float a = 0.17883277;
     const float b = 0.28466892;
     const float c = 0.55991073;
     e = max(e, vec3(0.0));
     vec3 lo = e * e / 3.0;
     vec3 hi = (exp((e - vec3(c)) / a) + vec3(b)) / 12.0;
-    return mix(hi, lo, step(e, vec3(0.5)));
+    vec3 s = mix(hi, lo, step(e, vec3(0.5)));
+    float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
+    vec3 nits = 1000.0 * pow(max(ys, 1e-4), 0.2) * s;
+    return max(BT2020_TO_709 * (nits / 203.0), vec3(0.0));
 }
 
-vec3 hdrToSdr(vec3 v) {
-    if (uHdrType <= 0) return v;
-    vec3 lin;
-    if (uHdrType == 1) {
-        lin = pqToLinear(v) * (10000.0 / 203.0);
-    } else {
-        vec3 s = hlgToScene(v);
-        float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
-        lin = s * pow(max(ys, 1e-4), 0.2) * (1000.0 / 203.0);
-    }
-    lin = max(BT2020_TO_709 * lin, vec3(0.0));
-    float m = max(max(lin.r, lin.g), lin.b);
-    const float knee = 0.90;
-    if (m > knee) {
-        float s = (m - knee) / (1.0 - knee);
-        float mapped = knee + (1.0 - knee) * s / (1.0 + s);
-        lin *= mapped / m;
-    }
-    return linearToDisplay(lin);
+float toneCurveC2(float x) {
+    const float s = 0.85;
+    const float m = 1.10;
+    const float x0 = 0.10;
+    const float y0 = 0.10 * (2.0 * 1.10 + 0.85) / 3.0;
+    const float y1 = 0.80;
+    const float x1 = x0 + (y1 - y0) / m;
+    const float h = 0.96 - y1;
+    x = max(x, 0.0);
+    float a = (m - s) / x0;
+    float xt = min(x, x0);
+    float toe = xt * (s + xt * (a - a * xt / (3.0 * x0)));
+    float u = max(m * (x - x1) / h, 0.0);
+    float sh = h * u * inversesqrt(1.0 + u * u);
+    float mid = y0 + m * (min(x, x1) - x0) + sh;
+    return (x < x0) ? toe : mid;
+}
+
+float shoulderWeight(float x) {
+    const float m = 1.10;
+    const float x0 = 0.10;
+    const float y0 = 0.10 * (2.0 * 1.10 + 0.85) / 3.0;
+    const float x1 = x0 + (0.80 - y0) / m;
+    const float h = 0.16;
+    float u = max(m * (x - x1) / h, 0.0);
+    float q = 1.0 + u * u;
+    return 1.0 - 1.0 / (q * sqrt(q));
 }
 
 vec3 sampleExt(vec2 uv) {
     return texture2D(sTexture, clamp(uv, uUvMin, uUvMax)).rgb;
 }
 
+vec3 fetchLinearHdr(vec2 uv) {
+    vec3 raw = sampleExt(uv);
+    return (uHdrType == 1) ? pqToLinear709(raw) : hlgToLinear709(raw);
+}
+
 void main() {
     vec2 uv = clamp(vTextureCoord, uUvMin, uUvMax);
-    vec3 c;
+    if (uHdrType <= 0) {
+        vec3 c;
+        if (uDownRatio > 1.25) {
+            vec2 o = uTexelSize * 0.5;
+            c = sampleExt(uv + vec2(-o.x, -o.y))
+              + sampleExt(uv + vec2( o.x, -o.y))
+              + sampleExt(uv + vec2(-o.x,  o.y))
+              + sampleExt(uv + vec2( o.x,  o.y));
+            c *= 0.25;
+        } else {
+            c = sampleExt(uv);
+        }
+        gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    vec3 hdr;
     if (uDownRatio > 1.25) {
         vec2 o = uTexelSize * 0.5;
-        c = sampleExt(uv + vec2(-o.x, -o.y))
-          + sampleExt(uv + vec2( o.x, -o.y))
-          + sampleExt(uv + vec2(-o.x,  o.y))
-          + sampleExt(uv + vec2( o.x,  o.y));
-        c *= 0.25;
+        hdr = (fetchLinearHdr(uv + vec2(-o.x, -o.y))
+             + fetchLinearHdr(uv + vec2( o.x, -o.y))
+             + fetchLinearHdr(uv + vec2(-o.x,  o.y))
+             + fetchLinearHdr(uv + vec2( o.x,  o.y))) * 0.25;
     } else {
-        c = sampleExt(uv);
+        hdr = fetchLinearHdr(uv);
     }
-    vec3 sdr = clamp(hdrToSdr(c), 0.0, 1.0);
-    gl_FragColor = vec4(sdr, 1.0);
+
+    float L = max(dot(hdr, LUMA709), 1e-6);
+    vec2 bd = uTexelSize * (uDownRatio > 1.25 ? 2.5 : 1.75);
+    float B = (4.0 * L
+             + 2.0 * dot(fetchLinearHdr(uv + vec2( bd.x, 0.0)), LUMA709)
+             + 2.0 * dot(fetchLinearHdr(uv + vec2(-bd.x, 0.0)), LUMA709)
+             + 2.0 * dot(fetchLinearHdr(uv + vec2(0.0,  bd.y)), LUMA709)
+             + 2.0 * dot(fetchLinearHdr(uv + vec2(0.0, -bd.y)), LUMA709)) * (1.0 / 12.0);
+    B = max(B, 1e-6);
+
+    float TL = toneCurveC2(L);
+    float TB = toneCurveC2(B);
+    float w = shoulderWeight(min(L, B));
+    float z = 8.0 * log2(L / B);
+    float D = 0.90 * (1.0 - TB) * z * inversesqrt(1.0 + z * z);
+    float Y = mix(TL, TB + D, w);
+
+    vec3 o = hdr * (Y / L);
+    o = mix(o, vec3(Y), 0.20 * w * w);
+    float mx = max(o.r, max(o.g, o.b));
+    float t = clamp((1.0 - Y) / max(mx - Y, 1e-5), 0.0, 1.0);
+    vec3 sdrLin = mix(vec3(Y), o, t);
+    gl_FragColor = vec4(linearToDisplay(sdrLin), 1.0);
 }
 """.trimIndent()
 
@@ -548,304 +602,570 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 1: 2x downsample pyramid (full -> half, half -> quarter). Stores filtered RGB + BT.709 luma in alpha.
-private val PYRAMID_DOWN_FRAGMENT_SHADER = """
+// Pass 1a: Self-Guided (mean, var) + (Cb, Cr) 2x2 init (full -> half) in RGBA8 (PYR_U8).
+private val PYRAMID_MV_INIT_SHADER = """
+precision highp float;
+
+uniform sampler2D uSrc;
+uniform vec2 uInvSrcSize;
+
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    vec2 p = (floor(gl_FragCoord.xy) * 2.0 + 0.5) * uInvSrcSize;
+    vec2 d = uInvSrcSize;
+    vec3 c0 = texture2D(uSrc, p).rgb;
+    vec3 c1 = texture2D(uSrc, p + vec2(d.x, 0.0)).rgb;
+    vec3 c2 = texture2D(uSrc, p + vec2(0.0, d.y)).rgb;
+    vec3 c3 = texture2D(uSrc, p + d).rgb;
+
+    float y0 = dot(c0, LUMA709);
+    float y1 = dot(c1, LUMA709);
+    float y2 = dot(c2, LUMA709);
+    float y3 = dot(c3, LUMA709);
+
+    float m = 0.25 * (y0 + y1 + y2 + y3);
+    float v = 0.25 * ((y0 - m) * (y0 - m) + (y1 - m) * (y1 - m)
+                    + (y2 - m) * (y2 - m) + (y3 - m) * (y3 - m));
+
+    vec3 cm = 0.25 * (c0 + c1 + c2 + c3);
+    float cb = (cm.b - m) / 1.8556 + 0.5;
+    float cr = (cm.r - m) / 1.5748 + 0.5;
+
+    gl_FragColor = vec4(clamp(m, 0.0, 1.0), clamp(sqrt(v) * 2.0, 0.0, 1.0),
+                        clamp(cb, 0.0, 1.0), clamp(cr, 0.0, 1.0));
+}
+""".trimIndent()
+
+// Pass 1b/1c: Self-Guided (mean, var) + (Cb, Cr) 2x2 pyramid downsample (half->quarter->eighth).
+private val PYRAMID_MV_DOWN_SHADER = """
+precision highp float;
+
+uniform sampler2D uChild;
+uniform vec2 uInvChildSize;
+
+vec2 dec(vec2 t) {
+    float s = t.y * 0.5;
+    return vec2(t.x, s * s);
+}
+
+void main() {
+    vec2 p = (floor(gl_FragCoord.xy) * 2.0 + 0.5) * uInvChildSize;
+    vec2 d = uInvChildSize;
+    vec4 t0 = texture2D(uChild, p);
+    vec4 t1 = texture2D(uChild, p + vec2(d.x, 0.0));
+    vec4 t2 = texture2D(uChild, p + vec2(0.0, d.y));
+    vec4 t3 = texture2D(uChild, p + d);
+
+    vec2 a = dec(t0.rg);
+    vec2 b = dec(t1.rg);
+    vec2 c = dec(t2.rg);
+    vec2 e = dec(t3.rg);
+
+    float m = 0.25 * (a.x + b.x + c.x + e.x);
+    float vb = 0.25 * ((a.x - m) * (a.x - m) + (b.x - m) * (b.x - m)
+                     + (c.x - m) * (c.x - m) + (e.x - m) * (e.x - m));
+    float v = 0.25 * (a.y + b.y + c.y + e.y) + vb;
+
+    float cb = 0.25 * (t0.b + t1.b + t2.b + t3.b);
+    float cr = 0.25 * (t0.a + t1.a + t2.a + t3.a);
+
+    gl_FragColor = vec4(clamp(m, 0.0, 1.0), clamp(sqrt(v) * 2.0, 0.0, 1.0),
+                        clamp(cb, 0.0, 1.0), clamp(cr, 0.0, 1.0));
+}
+""".trimIndent()
+
+// Pass 2A: Separable 7-tap Wiener Horizontal Pass (Prompt 1) for 1.5x downscale compensation.
+// Packs RGBA8: R=Y0, G=128/255 + dYh*0.625, B=yMinH, A=yMaxH.
+private val WIENER_H_FRAGMENT_SHADER = """
 precision highp float;
 
 varying vec2 vTexCoord;
 uniform sampler2D uSrc;
-uniform vec2 uSrcTexel;
+uniform vec2 uTexel;
 
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 
-vec3 fetchAt(vec2 o) {
-    return texture2D(uSrc, vTexCoord + o * uSrcTexel).rgb;
+float lumaAt(float dx) {
+    return dot(texture2D(uSrc, vTexCoord + vec2(dx * uTexel.x, 0.0)).rgb, LUMA709);
 }
 
 void main() {
-    vec3 c = fetchAt(vec2( 0.0,  0.0)) * 0.5;
-    c += fetchAt(vec2(-1.0, -1.0)) * 0.125;
-    c += fetchAt(vec2( 1.0, -1.0)) * 0.125;
-    c += fetchAt(vec2(-1.0,  1.0)) * 0.125;
-    c += fetchAt(vec2( 1.0,  1.0)) * 0.125;
-    gl_FragColor = vec4(c, dot(c, LUMA));
+    float ym3 = lumaAt(-3.0);
+    float ym2 = lumaAt(-2.0);
+    float ym1 = lumaAt(-1.0);
+    float y0  = lumaAt( 0.0);
+    float yp1 = lumaAt( 1.0);
+    float yp2 = lumaAt( 2.0);
+    float yp3 = lumaAt( 3.0);
+
+    float yw = -0.0942965 * (ym3 + yp3)
+               -0.2020387 * (ym2 + yp2)
+               +0.3685577 * (ym1 + yp1)
+               +0.8555550 * y0;
+    float dYh = clamp(yw - y0, -0.40, 0.40);
+    float encDelta = (128.0 / 255.0) + dYh * 0.625;
+    float yMinH = min(y0, min(ym1, yp1));
+    float yMaxH = max(y0, max(ym1, yp1));
+
+    gl_FragColor = vec4(clamp(y0, 0.0, 1.0), clamp(encDelta, 0.0, 1.0),
+                        clamp(yMinH, 0.0, 1.0), clamp(yMaxH, 0.0, 1.0));
 }
 """.trimIndent()
 
-// Pass 2 (Hybrid v5):
-// - uTargetMode == 0 (STREAK_1080P): full v3 crispness (CAS 1px + RCAS 1.85px + DoG 3.5px) + FBO 3D depth + zero plastic smoothing.
-// - uTargetMode == 1 (STORY_4K): optical 4K TikTok-Quality recipe (gentle micro-crispness + 3D Local Laplacian depth + pure whites + warm pop).
-private val CLARITY_FRAGMENT_SHADER = """
+// Pass 2B: Unified SnapHD v6 Perceptual Engine:
+// - Prompt 1: Vertical 7-tap Wiener + rational soft-knee zero-white-halo clamp
+// - Prompt 2 (p2_a + p2_b): Single-pass 4x4 Structure Tensor + Coherence + 3x3 halo clamp
+// - Prompt 3 (p3_a): CbCr Skin Ellipse + 4:2:0 +-2px luma-guided chroma de-fringing + gamut k
+// - Prompt 4: Pyramid Opponent Saliency (0.03..0.14) + JND Soft Shrinkage (0.50)
+// - Prompt 7 (p7_a): Self-Guided (mean, var) 3D Illumination-Reflectance Pop
+// - Prompt 8: Fast sqrt-Halley OKLab + trig-free HK deepening (SNAPHD_VIVID)
+private val UNIFIED_CLARITY_SHADER = """
 precision highp float;
 
 varying vec2 vTexCoord;
 uniform sampler2D uFull;
+uniform sampler2D uWienerH;
 uniform sampler2D uHalf;
 uniform sampler2D uQuarter;
-uniform sampler2D uPrevTex;
-uniform int uHasPrev;
+uniform sampler2D uEighth;
 uniform vec2 uTexel;
-uniform vec2 uInvOutSize;
 uniform int uColorMode;   // 0 = NATURAL, 1 = SNAPHD_VIVID
 uniform int uTargetMode;  // 0 = STREAK_1080P, 1 = STORY_4K
 
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-const float BILAT_K = 250.0;
+const vec3 W709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 OK_A = vec3(0.3405, -0.4653,  0.1248);
+const vec3 OK_B = vec3(0.1051,  0.3189, -0.4240);
 
-vec3 S(float x, float y) {
-    return texture2D(uFull, vTexCoord + vec2(x, y) * uTexel).rgb;
+const vec2 SKIN_C  = vec2(-0.072, 0.111);
+const vec2 SKIN_U  = vec2(-0.545, 0.839);
+const vec2 SKIN_V  = vec2( 0.839, 0.545);
+const vec2 SKIN_AB = vec2( 0.085, 0.035);
+
+const mat3 M_LRGB_TO_LMS = mat3(
+    +0.4122214708, +0.2119034982, +0.0883024619,
+    +0.5363325363, +0.6806995451, +0.2817188376,
+    +0.0514459929, +0.1073969566, +0.6299787005
+);
+const mat3 M_LMS_TO_OKLAB = mat3(
+    +0.2104542553, +1.9779984951, +0.0259040371,
+    +0.7936177850, -2.4285922050, +0.7827717662,
+    -0.0040720468, +0.4505937099, -0.8086757660
+);
+const mat3 M_OKLAB_TO_LMS = mat3(
+    +1.0000000000, +1.0000000000, +1.0000000000,
+    +0.3963377774, -0.1055613458, -0.0894841775,
+    +0.2158037573, -0.0638541728, -1.2914855480
+);
+const mat3 M_LMS_TO_LRGB = mat3(
+    +4.0767416621, -1.2684380046, -0.0041960863,
+    -3.3077115913, +2.6097574011, -0.7034186147,
+    +0.2309699292, -0.3413193965, +1.7076147010
+);
+
+float lumaY(vec3 c) { return dot(c, W709); }
+
+vec2 decMV(vec2 t) {
+    float s = t.y * 0.5;
+    return vec2(t.x, s * s);
 }
 
-float LS(float x, float y) {
-    return dot(S(x, y), LUMA);
+vec2 cbcr709(vec3 c) {
+    float y = dot(c, W709);
+    return vec2((c.b - y) * (1.0 / 1.8556), (c.r - y) * (1.0 / 1.5748));
 }
 
-float min4(float a, float b, float c, float d) {
-    return min(min(a, b), min(c, d));
+float skinWeight(vec3 rgbBlur) {
+    float y = dot(rgbBlur, W709);
+    vec2 p = cbcr709(rgbBlur) - SKIN_C;
+    vec2 tv = vec2(dot(p, SKIN_U), dot(p, SKIN_V)) / SKIN_AB;
+    float e = sqrt(dot(tv, tv));
+    float wc = 1.0 - smoothstep(0.75, 1.35, e);
+    float wy = smoothstep(0.10, 0.25, y) * (1.0 - smoothstep(0.90, 0.98, y));
+    return wc * wy;
 }
 
-float max4(float a, float b, float c, float d) {
-    return max(max(a, b), max(c, d));
+void chromaTap(vec3 c, float yTap, float yC, float spatial, inout vec3 acc, inout float wsum) {
+    float dy = yTap - yC;
+    float r = 1.0 / (1.0 + 400.0 * dy * dy);
+    float w = spatial * r * r;
+    acc += w * (c - yTap);
+    wsum += w;
 }
 
-float boxStep(float x, float lo, float hi, float soft) {
-    return smoothstep(lo - soft, lo, x) * (1.0 - smoothstep(hi, hi + soft, x));
+vec3 fastCbrt(vec3 x) {
+    vec3 ax = abs(x);
+    vec3 u = sqrt(sqrt(ax));
+    vec3 p = vec3(0.46152344) + 0.53847656 * u;
+    vec3 p3 = p * p * p;
+    vec3 y = u * p * (p3 + 2.0 * u) / (2.0 * p3 + u);
+    return sign(x) * y;
 }
 
-float casLuma(float c, float n, float s, float e, float w,
-              float mn, float mx, float sharp) {
-    float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
-    float wgt = amp * (-1.0 / mix(8.0, 5.0, sharp));
-    return (c + wgt * (n + s + e + w)) / (1.0 + 4.0 * wgt);
+vec3 srgbToLinear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((max(c, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), c));
 }
 
-float rcasLuma(float e, float b, float d, float f, float h, float sharp) {
-    float mn4 = min4(b, d, f, h);
-    float mx4 = max4(b, d, f, h);
-    float hitMin = mn4 / max(4.0 * mx4, 0.001);
-    float hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -0.001);
-    float lobe = max(-hitMin, hitMax);
-    lobe = max(-0.20, min(lobe, 0.0)) * sharp;
-    return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+vec3 linearToSrgb(vec3 c) {
+    vec3 cl = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 lo = 12.92 * cl;
+    vec3 hi = 1.055 * pow(max(cl, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), cl));
 }
 
-float bw(vec3 a, vec3 b, float ws) {
-    vec3 d = a - b;
-    return ws * exp(-dot(d, d) * BILAT_K);
+vec3 applyOklabVibrancyHK(vec3 srgb, float vibrancy, float hkStrength, float skin) {
+    vec3 linRgb = srgbToLinear(srgb);
+    vec3 lms = M_LRGB_TO_LMS * linRgb;
+    vec3 lab = M_LMS_TO_OKLAB * fastCbrt(lms);
+    float L = lab.x;
+    vec2 ab = lab.yz;
+    float C = length(ab);
+
+    float neutralMask = smoothstep(0.012, 0.045, C);
+    vec2 abDir = ab / max(C, 0.0001);
+
+    float rgbMin = min(linRgb.r, min(linRgb.g, linRgb.b));
+    float rgbMax = max(linRgb.r, max(linRgb.g, linRgb.b));
+    float wallHeadroom = smoothstep(0.0, 0.03, rgbMin) * (1.0 - smoothstep(0.80, 1.0, rgbMax));
+    float chromaTaper = 1.0 - smoothstep(0.06, 0.22, C);
+    float lumaHeadroom = (1.0 - smoothstep(0.68, 0.98, L)) * smoothstep(0.0, 0.14, L);
+
+    // Protect skin tones from excess vibrancy
+    float skinDamp = 1.0 - 0.72 * skin;
+    float chromaScale = 1.0 + vibrancy * skinDamp * neutralMask * chromaTaper * lumaHeadroom
+                              * (0.35 + 0.65 * wallHeadroom);
+    vec2 abNew = ab * chromaScale;
+    float CNew = C * chromaScale;
+
+    float hkHue = clamp(0.62 + dot(abDir, vec2(0.18, -0.36)), 0.25, 1.0);
+    float hkLumaEnv = smoothstep(0.04, 0.32, L) * (1.0 - 0.35 * smoothstep(0.85, 1.0, L));
+    float deltaL = hkStrength * skinDamp * neutralMask * hkHue * hkLumaEnv * CNew;
+    float LNew = clamp(L - deltaL, 0.0, 1.0);
+
+    vec3 lmsC = M_OKLAB_TO_LMS * vec3(LNew, abNew);
+    vec3 outRgb = M_LMS_TO_LRGB * (lmsC * lmsC * lmsC);
+
+    float g = clamp(LNew * LNew * LNew, 0.0, 1.0);
+    vec3 hiRatio = max(outRgb - g, vec3(0.0)) / max(1.0 - g, 0.0001);
+    vec3 loRatio = max(g - outRgb, vec3(0.0)) / max(g, 0.0001);
+    float rho = max(hiRatio.r, max(hiRatio.g, max(hiRatio.b,
+                   max(loRatio.r, max(loRatio.g, loRatio.b)))));
+
+    vec3 hiIn = max(linRgb - g, vec3(0.0)) / max(1.0 - g, 0.0001);
+    vec3 loIn = max(g - linRgb, vec3(0.0)) / max(g, 0.0001);
+    float rhoIn = max(hiIn.r, max(hiIn.g, max(hiIn.b,
+                   max(loIn.r, max(loIn.g, loIn.b)))));
+
+    float rho0 = 0.78;
+    float rhoMax = max(0.96, min(rhoIn, 0.995));
+    float h = max(rhoMax - rho0, 0.0001);
+    float d = max(rho - rho0, 0.0);
+    float rhoSafe = rho0 + (h * d) / (h + d);
+    float t = mix(1.0, rhoSafe / max(rho, rho0), step(rho0, rho));
+    outRgb = mix(vec3(g), outRgb, t);
+
+    vec3 finalLin = mix(linRgb, outRgb, neutralMask);
+    return linearToSrgb(finalLin);
 }
 
-// Universal scene-safe TikTok-inspired grade: neutral whites, rich warm textures, skin protection, deep blacks.
-vec3 vividGrade(vec3 c, float blackPt) {
-    c = clamp(c, 0.0, 1.0);
+float wienerVerticalDelta(float yC) {
+    vec4 wm3 = texture2D(uWienerH, vTexCoord + vec2(0.0, -3.0 * uTexel.y));
+    vec4 wm2 = texture2D(uWienerH, vTexCoord + vec2(0.0, -2.0 * uTexel.y));
+    vec4 wm1 = texture2D(uWienerH, vTexCoord + vec2(0.0, -1.0 * uTexel.y));
+    vec4 w0  = texture2D(uWienerH, vTexCoord);
+    vec4 wp1 = texture2D(uWienerH, vTexCoord + vec2(0.0,  1.0 * uTexel.y));
+    vec4 wp2 = texture2D(uWienerH, vTexCoord + vec2(0.0,  2.0 * uTexel.y));
+    vec4 wp3 = texture2D(uWienerH, vTexCoord + vec2(0.0,  3.0 * uTexel.y));
 
-    // S-curve anchored at 0 and 1: deeper shadows, zero lift.
-    vec3 s = c * c * (3.0 - 2.0 * c);
-    c = mix(c, s, 0.16);
+    float ym3 = wm3.r + (wm3.g - (128.0 / 255.0)) * 1.6;
+    float ym2 = wm2.r + (wm2.g - (128.0 / 255.0)) * 1.6;
+    float ym1 = wm1.r + (wm1.g - (128.0 / 255.0)) * 1.6;
+    float yw0 = w0.r  + (w0.g  - (128.0 / 255.0)) * 1.6;
+    float yp1 = wp1.r + (wp1.g - (128.0 / 255.0)) * 1.6;
+    float yp2 = wp2.r + (wp2.g - (128.0 / 255.0)) * 1.6;
+    float yp3 = wp3.r + (wp3.g - (128.0 / 255.0)) * 1.6;
 
-    float y = dot(c, LUMA);
-    float mx = max(c.r, max(c.g, c.b));
-    float mn = min(c.r, min(c.g, c.b));
-    float chroma = mx - mn;
+    float y2d = -0.0942965 * (ym3 + yp3)
+                -0.2020387 * (ym2 + yp2)
+                +0.3685577 * (ym1 + yp1)
+                +0.8555550 * yw0;
+    float dY = y2d - yC;
 
-    // Clean ceramic/paper whites: pull off-white casts toward pure neutral.
-    float hiMask = smoothstep(0.62, 0.90, y);
-    float nearNeutral = 1.0 - smoothstep(0.035, 0.14, chroma);
-    c = mix(c, vec3(y), hiMask * nearNeutral * 0.68);
-
-    y = dot(c, LUMA);
-    mx = max(c.r, max(c.g, c.b));
-    mn = min(c.r, min(c.g, c.b));
-    chroma = mx - mn;
-
-    // Skin-tone protection in BT.709 YCbCr.
-    float cb = dot(c, vec3(-0.1146, -0.3854,  0.5000));
-    float cr = dot(c, vec3( 0.5000, -0.4542, -0.0458));
-    float skin = boxStep(cb, -0.20, -0.01, 0.04) * boxStep(cr, 0.03, 0.17, 0.035)
-               * smoothstep(0.0, 0.03, c.r - c.g)
-               * smoothstep(-0.03, 0.03, c.g - c.b)
-               * smoothstep(0.10, 0.25, y);
-
-    // Warm non-skin textures (coffee, crema, wood, food).
-    float warm = step(c.g, c.r) * step(c.b, c.g);
-    float warmMask = warm * smoothstep(0.10, 0.28, chroma)
-                   * (1.0 - smoothstep(0.55, 0.85, y)) * (1.0 - 0.85 * skin);
-
-    float lumAd = smoothstep(0.04, 0.25, y) * (1.0 - 0.60 * smoothstep(0.85, 1.0, y));
-    float vib = 0.23 * (1.0 - smoothstep(0.18, 0.65, chroma)) * lumAd * (1.0 - 0.80 * skin);
-    float sat = 1.0 + vib + 0.08 * warmMask;
-
-    vec3 dv = c - vec3(y);
-    vec3 lim = vec3(1.0e4);
-    if (dv.r > 1e-5) lim.r = (1.0 - y) / dv.r; else if (dv.r < -1e-5) lim.r = -y / dv.r;
-    if (dv.g > 1e-5) lim.g = (1.0 - y) / dv.g; else if (dv.g < -1e-5) lim.g = -y / dv.g;
-    if (dv.b > 1e-5) lim.b = (1.0 - y) / dv.b; else if (dv.b < -1e-5) lim.b = -y / dv.b;
-    sat = max(1.0, min(sat, min(lim.r, min(lim.g, lim.b))));
-
-    c = vec3(y) + dv * sat;
-    c = max(c - vec3(blackPt), vec3(0.0)) / (1.0 - blackPt);
-    float ll = dot(c, LUMA);
-    c *= mix(0.97, 1.0, smoothstep(0.0, 0.20, ll));
-    return clamp(c, 0.0, 1.0);
+    float yMin = min(w0.b, min(wm1.b, wp1.b));
+    float yMax = max(w0.a, max(wm1.a, wp1.a));
+    float wWhite = clamp((0.85 - yMax) / 0.30, 0.0, 1.0);
+    float posLim = max(yMax - yC, 0.0) + 0.06 * wWhite;
+    float negLim = max(yC - yMin, 0.0) + 0.08;
+    if (dY > 0.0) {
+        dY = dY * posLim / (dY + posLim + 1e-5);
+    } else {
+        float ad = -dY;
+        dY = -(ad * negLim / (ad + negLim + 1e-5));
+    }
+    return dY;
 }
 
 void main() {
-    vec3 c0  = S( 0.0,  0.0);
-    vec3 cN  = S( 0.0, -1.0);
-    vec3 cS  = S( 0.0,  1.0);
-    vec3 cE  = S( 1.0,  0.0);
-    vec3 cW  = S(-1.0,  0.0);
-    vec3 cNW = S(-1.0, -1.0);
-    vec3 cNE = S( 1.0, -1.0);
-    vec3 cSW = S(-1.0,  1.0);
-    vec3 cSE = S( 1.0,  1.0);
+    vec3 cC = texture2D(uFull, vTexCoord).rgb;
+    float yC = lumaY(cC);
 
-    float y0  = dot(c0,  LUMA);
-    float yN  = dot(cN,  LUMA);
-    float yS  = dot(cS,  LUMA);
-    float yE  = dot(cE,  LUMA);
-    float yW  = dot(cW,  LUMA);
-    float yNW = dot(cNW, LUMA);
-    float yNE = dot(cNE, LUMA);
-    float ySW = dot(cSW, LUMA);
-    float ySE = dot(cSE, LUMA);
-
-    float lmn = min(y0, min(min4(yN, yS, yE, yW), min4(yNW, yNE, ySW, ySE)));
-    float lmx = max(y0, max(max4(yN, yS, yE, yW), max4(yNW, yNE, ySW, ySE)));
-    float range = lmx - lmn;
-
-    float flatDenoise = 1.0 - smoothstep(0.015, 0.045, range);
-    float sharpGate   = smoothstep(0.010, 0.040, range);
-
-    // NATURAL mode: light optical CAS only
+    // NATURAL mode: clean Wiener pre-downscale for Streak, zero color grading
     if (uColorMode == 0) {
-        float cas = casLuma(y0, yN, yS, yE, yW, lmn, lmx, 0.35);
-        float d = clamp(cas - y0, -0.06, 0.06);
-        float yT = clamp(y0 + d * sharpGate, lmn - 0.005, lmx + 0.005);
-        gl_FragColor = vec4(clamp(c0 + vec3(yT - y0), 0.0, 1.0), 1.0);
+        if (uTargetMode == 0) {
+            float dW = wienerVerticalDelta(yC) * 0.45;
+            gl_FragColor = vec4(clamp(cC + vec3(dW), 0.0, 1.0), 1.0);
+        } else {
+            gl_FragColor = vec4(cC, 1.0);
+        }
         return;
     }
 
-    // 1) Very light flat-area denoise (0.08 keeps optical micro-texture crisp, zero plastic look)
-    float denoiseAmt = (uTargetMode == 1) ? 0.05 : 0.10;
-    float wC = 1.5;
-    float wA = bw(c0, cN, 1.0) + bw(c0, cS, 1.0) + bw(c0, cE, 1.0) + bw(c0, cW, 1.0);
-    float wB = bw(c0, cNW, 0.7) + bw(c0, cNE, 0.7) + bw(c0, cSW, 0.7) + bw(c0, cSE, 0.7);
-    vec3 acc = c0 * wC
-      + cN  * bw(c0, cN, 1.0)  + cS  * bw(c0, cS, 1.0)
-      + cE  * bw(c0, cE, 1.0)  + cW  * bw(c0, cW, 1.0)
-      + cNW * bw(c0, cNW, 0.7) + cNE * bw(c0, cNE, 0.7)
-      + cSW * bw(c0, cSW, 0.7) + cSE * bw(c0, cSE, 0.7);
-    vec3 bilat = acc / (wC + wA + wB);
-    vec3 base = mix(c0, bilat, flatDenoise * denoiseAmt);
-    float yB = dot(base, LUMA);
+    // 1. 3x3 + 4 far axial taps (4:2:0 chroma pitch)
+    vec3 cUL = texture2D(uFull, vTexCoord + uTexel * vec2(-1.0, -1.0)).rgb;
+    vec3 cU  = texture2D(uFull, vTexCoord + uTexel * vec2( 0.0, -1.0)).rgb;
+    vec3 cUR = texture2D(uFull, vTexCoord + uTexel * vec2( 1.0, -1.0)).rgb;
+    vec3 cL  = texture2D(uFull, vTexCoord + uTexel * vec2(-1.0,  0.0)).rgb;
+    vec3 cR  = texture2D(uFull, vTexCoord + uTexel * vec2( 1.0,  0.0)).rgb;
+    vec3 cDL = texture2D(uFull, vTexCoord + uTexel * vec2(-1.0,  1.0)).rgb;
+    vec3 cD  = texture2D(uFull, vTexCoord + uTexel * vec2( 0.0,  1.0)).rgb;
+    vec3 cDR = texture2D(uFull, vTexCoord + uTexel * vec2( 1.0,  1.0)).rgb;
 
-    // Skin protection for sharpening
-    float cb0 = dot(c0, vec3(-0.1146, -0.3854,  0.5000));
-    float cr0 = dot(c0, vec3( 0.5000, -0.4542, -0.0458));
-    float skin0 = boxStep(cb0, -0.20, -0.01, 0.04) * boxStep(cr0, 0.03, 0.17, 0.035)
-                * smoothstep(0.0, 0.03, c0.r - c0.g)
-                * smoothstep(-0.03, 0.03, c0.g - c0.b)
-                * smoothstep(0.10, 0.25, y0);
+    float yUL = lumaY(cUL), yU = lumaY(cU), yUR = lumaY(cUR);
+    float yL  = lumaY(cL),                 yR  = lumaY(cR);
+    float yDL = lumaY(cDL), yD = lumaY(cD), yDR = lumaY(cDR);
 
-    // 2) Fine band (1.0 texel CAS)
-    float casSharp = (uTargetMode == 1) ? 0.42 : 0.78;
-    float casY = casLuma(yB, yN, yS, yE, yW, min(lmn, yB), max(lmx, yB), casSharp);
-    float dFine = casY - yB;
+    float yMin = min(min(min(yUL, yU), min(yUR, yL)), min(min(yC, yR), min(yDL, min(yD, yDR))));
+    float yMax = max(max(max(yUL, yU), max(yUR, yL)), max(max(yC, yR), max(yDL, max(yD, yDR))));
 
-    // 3) Mid band (1.85 texel FSR RCAS)
-    float yRN = LS( 0.0, -1.85);
-    float yRS = LS( 0.0,  1.85);
-    float yRE = LS( 1.85,  0.0);
-    float yRW = LS(-1.85,  0.0);
-    float rcasSharp = (uTargetMode == 1) ? 0.45 : 0.70;
-    float rcasY = rcasLuma(yB, yRN, yRW, yRE, yRS, rcasSharp);
-    float dRcas = rcasY - yB;
+    // 2. Prompt 7 (p7_a): Self-Guided Illumination-Reflectance 3D Pop + Saliency
+    vec4 hT = texture2D(uHalf, vTexCoord);
+    vec4 qT = texture2D(uQuarter, vTexCoord);
+    vec4 eT = texture2D(uEighth, vTexCoord);
+    vec2 h = decMV(hT.rg);
+    vec2 q = decMV(qT.rg);
+    vec2 e = decMV(eT.rg);
 
-    // 4) Structural DoG band (3.5 texel) + FBO Broad 3D Local Laplacian (uHalf - uQuarter)
-    float r = 3.5;
-    float rd = 3.5 * 0.70710678;
-    float yM0 = LS( 0.0, -r);
-    float yM1 = LS( 0.0,  r);
-    float yM2 = LS( r,  0.0);
-    float yM3 = LS(-r,  0.0);
-    float yM4 = LS(-rd, -rd);
-    float yM5 = LS( rd, -rd);
-    float yM6 = LS(-rd,  rd);
-    float yM7 = LS( rd,  rd);
-    float blur = (yB * 2.0 + yM0 + yM1 + yM2 + yM3 + yM4 + yM5 + yM6 + yM7) / 10.0;
-    float dog = yB - blur;
+    const float eps2 = 0.0025;
+    vec3 a = vec3(h.y, q.y, e.y) / (vec3(h.y, q.y, e.y) + eps2);
+    vec3 Ls = vec3(h.x, q.x, e.x) + a * (yC - vec3(h.x, q.x, e.x));
+    float L = dot(Ls, vec3(0.45, 0.35, 0.20));
 
-    vec4 hS = texture2D(uHalf, vTexCoord);
-    float Ql = texture2D(uQuarter, vTexCoord).a;
-    float dBroad = hS.a - Ql;
+    const float delta = 1.0 / 256.0;
+    float ly = log2(yC + delta);
+    float ll = log2(L + delta);
+    float r = ly - ll;
+    float N = smoothstep(0.015, 0.06, abs(r));
+    float S = smoothstep(0.03, 0.15, L);
+    float gammaR = (uTargetMode == 0) ? 1.22 : 1.18;
+    float dr = (gammaR - 1.0) * N * S * r;
+    dr *= inversesqrt(1.0 + dr * dr * (1.0 / 0.35) * (1.0 / 0.35));
 
-    // Edge-aware broad damping so large edges never form halos while smooth 3D surfaces pop
-    float broadEdge = smoothstep(0.08, 0.28, max(range, abs(dBroad) * 2.2));
-    float midMask   = smoothstep(0.08, 0.30, yB) * (1.0 - smoothstep(0.82, 0.97, yB));
-    float gleamMask = smoothstep(0.50, 0.64, yB) * (1.0 - smoothstep(0.84, 0.94, yB));
+    // Illumination toe + rolloff
+    float L1 = max(exp2(0.98 * ll) - pow(delta, 0.98), 0.0);
+    float L2 = L1 * (0.94 + 0.06 * smoothstep(0.0, 0.18, L1));
+    float ks = clamp((L2 - 0.80) / 0.20, 0.0, 1.0);
+    float Lp = L2 + 0.18 * 0.20 * ks * ks * (1.0 - ks);
 
-    float kFine   = (uTargetMode == 1) ? 0.40 : 0.68;
-    float kRcas   = (uTargetMode == 1) ? 0.42 : 0.78;
-    float kDog    = (uTargetMode == 1) ? 0.35 : 0.55;
-    float kBroad  = (uTargetMode == 1) ? 0.45 : 0.35;
-    float gPos    = (uTargetMode == 1) ? 0.25 : 0.42;
-    float gLift   = (uTargetMode == 1) ? 0.006 : 0.010;
-    float ovr     = (uTargetMode == 1) ? 0.008 : 0.011;
+    float hh = max(-log2(Lp + delta) - max(r, 0.0), 0.0);
+    float dp = max(dr, 0.0);
+    dr = dr - dp + dp * hh / (hh + dp + 1e-4);
+    float yPop = max((Lp + delta) * exp2(r + dr) - delta, 0.0);
+    float dPop = clamp(yPop - yC, -0.10, 0.10);
 
-    float dGleam = max(dog, 0.0) * gPos * gleamMask * (1.0 - skin0);
-    float dBroadTerm = dBroad * kBroad * (1.0 - 0.85 * broadEdge) * midMask;
+    // 3. Prompt 4: Pyramid Opponent Saliency (0.03..0.14) + Soft JND Shrinkage (0.50)
+    vec2 cbcrC = cbcr709(cC);
+    float sL = abs(yC - 0.5 * (h.x + e.x));
+    float sC = length(cbcrC - (0.5 * (hT.ba + eT.ba) - 0.5));
+    float sRaw = sL + 1.4 * sC;
+    float saliency = smoothstep(0.03, 0.14, sRaw);
 
-    float dTot = (dFine * kFine * (1.0 - 0.30 * skin0)
-                + dRcas * kRcas * (1.0 - 0.20 * skin0)
-                + dog * kDog * midMask
-                + dGleam) * sharpGate + dBroadTerm;
+    float yBlur = (yUL + yUR + yDL + yDR + 2.0 * (yU + yD + yL + yR) + 4.0 * yC) * 0.0625;
+    float dDetail = yC - yBlur;
+    float tBase = 0.008 + 0.012 * (1.0 - smoothstep(0.10, 0.35, yC));
+    float tJnd = tBase * mix(1.0, 0.20, saliency);
+    float dShrink = sign(dDetail) * max(abs(dDetail) - tJnd, 0.0) - dDetail;
+    float dJnd = 0.50 * (1.0 - saliency) * dShrink;
 
-    // Asymmetric halo guard: tighter on positive bright side at sharp edges
-    float maxPos = mix(0.18, 0.10, broadEdge);
-    dTot = clamp(dTot, -0.20, maxPos);
+    // 4. Prompt 2 (p2_a + p2_b): Structure Tensor Anisotropic Sharpening + Halo Clamp
+    float gx = ((yUR + 2.0 * yR + yDR) - (yUL + 2.0 * yL + yDL)) * 0.25;
+    float gy = ((yDL + 2.0 * yD + yDR) - (yUL + 2.0 * yU + yUR)) * 0.25;
+    float G = sqrt(gx * gx + gy * gy);
 
-    float gmn = min(lmn, min(min4(yRN, yRS, yRE, yRW), min(min4(yM0, yM1, yM2, yM3), min4(yM4, yM5, yM6, yM7))));
-    float gmx = max(lmx, max(max4(yRN, yRS, yRE, yRW), max(max4(yM0, yM1, yM2, yM3), max4(yM4, yM5, yM6, yM7))));
-    float yOut = clamp(yB + dTot, gmn - ovr, gmx + ovr);
-    float dGleamLift = gLift * gleamMask * sharpGate * (1.0 - skin0);
+    // 2x2 sub-gradient tensor from 3x3 for fast 1-pass anisotropy
+    float gx0 = (yC - yL); float gy0 = (yC - yU);
+    float gx1 = (yR - yC); float gy1 = (yD - yC);
+    float Jxx = 0.5 * (gx0 * gx0 + gx1 * gx1) + gx * gx;
+    float Jyy = 0.5 * (gy0 * gy0 + gy1 * gy1) + gy * gy;
+    float Jxy = 0.5 * (gx0 * gy0 + gx1 * gy1) + gx * gy;
+    float trace = Jxx + Jyy + 1e-4;
+    float deltaT = (Jxx - Jyy) * (Jxx - Jyy) + 4.0 * Jxy * Jxy;
+    float C = deltaT / (trace * trace);
+    float gateC = smoothstep(0.15, 0.45, C);
 
-    // Subtle half-res chroma cleanup on flat areas only
-    vec3 cChroma = base - vec3(yB);
-    vec3 hChroma = hS.rgb - vec3(hS.a);
-    float cGate = flatDenoise * (1.0 - smoothstep(0.03, 0.10, length(cChroma - hChroma)));
-    vec3 chroma = mix(cChroma, hChroma, cGate * 0.40);
+    float kEig = sqrt(deltaT);
+    vec2 nVec = (Jxx >= Jyy) ? vec2(Jxx - Jyy + kEig, 2.0 * Jxy) : vec2(2.0 * Jxy, Jyy - Jxx + kEig);
+    float nLen = length(nVec);
+    nVec = (nLen > 1e-5) ? nVec / nLen : vec2(1.0, 0.0);
+    vec2 tVec = vec2(-nVec.y, nVec.x);
 
-    vec3 col = clamp(vec3(yOut + dGleamLift) + chroma, 0.0, 1.0);
+    float nMinus = lumaY(texture2D(uFull, vTexCoord - nVec * uTexel).rgb);
+    float nPlus  = lumaY(texture2D(uFull, vTexCoord + nVec * uTexel).rgb);
+    float tMinus = lumaY(texture2D(uFull, vTexCoord - tVec * uTexel).rgb);
+    float tPlus  = lumaY(texture2D(uFull, vTexCoord + tVec * uTexel).rgb);
+    float anisoStrength = (uTargetMode == 0) ? 0.35 : 0.28;
+    float dAniso = gateC * (anisoStrength * (2.0 * yC - nMinus - nPlus)
+                          + 0.06 * (0.5 * (tMinus + tPlus) - yC));
 
-    // 5) Universal scene-safe grade
-    float blackPt = (uTargetMode == 1) ? 0.008 : 0.010;
-    col = vividGrade(col, blackPt);
+    // 5. Prompt 1: Wiener 7-tap (STREAK_1080P only)
+    float dWiener = (uTargetMode == 0) ? wienerVerticalDelta(yC) * 0.88 : 0.0;
 
-    // 6) Ultra-low temporal blend on static flat pixels only
-    if (uHasPrev > 0) {
-        vec3 prev = texture2D(uPrevTex, gl_FragCoord.xy * uInvOutSize).rgb;
-        vec3 ad = abs(prev - col);
-        float dMax = max(ad.r, max(ad.g, ad.b));
-        float motion = smoothstep(0.012, 0.05, dMax);
-        float tMax = (uTargetMode == 1) ? 0.04 : 0.06;
-        float t = tMax * flatDenoise * (1.0 - motion);
-        col = mix(col, prev, t);
-    }
+    // 6. Prompt 3 (p3_a): Skin Ellipse Protection + Halo-Clamped Luma + 4:2:0 De-fringing
+    vec3 rgbBlur = (cUL + cUR + cDL + cDR + 2.0 * (cU + cD + cL + cR) + 4.0 * cC) * 0.0625;
+    float wSkin = skinWeight(rgbBlur);
+    float skinCore = smoothstep(0.015, 0.060, abs(dDetail));
+    float gSkin = mix(0.25, 1.0, skinCore);
+    float sharpGain = mix(1.0, gSkin, wSkin);
 
-    // 7) Tiny static dither against 8-bit HEVC banding
-    float h = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-    col += (h - 0.5) * (0.8 / 255.0);
+    float dSharp = (dWiener + dAniso) * sharpGain;
+    float yS = clamp(yC + dSharp + dPop + dJnd, yMin - 0.018, yMax + 0.018);
+    yS = clamp(yS, 0.0, 1.0);
 
-    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    // 4:2:0 luma-guided chroma de-fringing (+-2px)
+    vec3 fU = texture2D(uFull, vTexCoord + uTexel * vec2( 0.0, -2.0)).rgb;
+    vec3 fD = texture2D(uFull, vTexCoord + uTexel * vec2( 0.0,  2.0)).rgb;
+    vec3 fL = texture2D(uFull, vTexCoord + uTexel * vec2(-2.0,  0.0)).rgb;
+    vec3 fR = texture2D(uFull, vTexCoord + uTexel * vec2( 2.0,  0.0)).rgb;
+
+    vec3 dC = cC - vec3(yC);
+    vec3 acc = dC;
+    float wsum = 1.0;
+    chromaTap(cU,  yU,  yC, 0.75, acc, wsum);
+    chromaTap(cD,  yD,  yC, 0.75, acc, wsum);
+    chromaTap(cL,  yL,  yC, 0.75, acc, wsum);
+    chromaTap(cR,  yR,  yC, 0.75, acc, wsum);
+    chromaTap(cUL, yUL, yC, 0.50, acc, wsum);
+    chromaTap(cUR, yUR, yC, 0.50, acc, wsum);
+    chromaTap(cDL, yDL, yC, 0.50, acc, wsum);
+    chromaTap(cDR, yDR, yC, 0.50, acc, wsum);
+    chromaTap(fU,  lumaY(fU), yC, 0.50, acc, wsum);
+    chromaTap(fD,  lumaY(fD), yC, 0.50, acc, wsum);
+    chromaTap(fL,  lumaY(fL), yC, 0.50, acc, wsum);
+    chromaTap(fR,  lumaY(fR), yC, 0.50, acc, wsum);
+    vec3 dRef = acc / wsum;
+
+    float edgeGate = smoothstep(0.03, 0.15, G);
+    vec2 diffAB = vec2(dot(dRef - dC, OK_A), dot(dRef - dC, OK_B));
+    float realGate = 1.0 - smoothstep(0.12, 0.35, length(diffAB));
+    vec3 dChroma = mix(dC, dRef, 0.55 * edgeGate * realGate);
+
+    // Gamut-preserving chroma reconstruction
+    vec3 head = mix(vec3(yS), vec3(1.0 - yS), step(0.0, dChroma));
+    vec3 kk = head / max(abs(dChroma), vec3(1e-5));
+    float kGamut = min(1.0, min(kk.x, min(kk.y, kk.z)));
+    vec3 col = clamp(vec3(yS) + kGamut * dChroma, 0.0, 1.0);
+
+    // 7. Prompt 8: OKLab Vibrancy + Helmholtz-Kohlrausch 3D Color Richness
+    float vib = (uTargetMode == 0) ? 0.36 : 0.32;
+    float hk  = (uTargetMode == 0) ? 0.12 : 0.11;
+    col = applyOklabVibrancyHK(col, vib, hk, wSkin);
+
+    gl_FragColor = vec4(col, 1.0);
 }
 """.trimIndent()
 
-private val BLIT_FRAGMENT_SHADER = """
-precision mediump float;
+// Pass 3: Prompt 5 (p5_a) 14-tap Temporal Shimmer Stabilizer (workTex + prevFilteredTex -> pingFbo).
+private val TEMPORAL_STABILIZER_SHADER = """
+precision highp float;
+
+varying vec2 vTexCoord;
+uniform sampler2D uCurrentTex;
+uniform sampler2D uPrevFilteredTex;
+uniform vec2 uTexel;
+uniform float uHistoryValid;
+
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+
+float luma(vec3 c) { return dot(c, LUMA709); }
+
+void main() {
+    vec3 c = texture2D(uCurrentTex, vTexCoord).rgb;
+    if (uHistoryValid < 0.5) {
+        gl_FragColor = vec4(c, 1.0);
+        return;
+    }
+
+    vec3 p = texture2D(uPrevFilteredTex, vTexCoord).rgb;
+    vec2 tx = vec2(uTexel.x, 0.0);
+    vec2 ty = vec2(0.0, uTexel.y);
+
+    float yC  = luma(c);
+    float yN  = luma(texture2D(uCurrentTex, vTexCoord - ty).rgb);
+    float yS  = luma(texture2D(uCurrentTex, vTexCoord + ty).rgb);
+    float yW  = luma(texture2D(uCurrentTex, vTexCoord - tx).rgb);
+    float yE  = luma(texture2D(uCurrentTex, vTexCoord + tx).rgb);
+    float yNW = luma(texture2D(uCurrentTex, vTexCoord - tx - ty).rgb);
+    float yNE = luma(texture2D(uCurrentTex, vTexCoord + tx - ty).rgb);
+    float ySW = luma(texture2D(uCurrentTex, vTexCoord - tx + ty).rgb);
+    float ySE = luma(texture2D(uCurrentTex, vTexCoord + tx + ty).rgb);
+
+    float nbMin = min(min(min(yNW, yN), min(yNE, yW)), min(min(yC, yE), min(ySW, min(yS, ySE))));
+    float nbMax = max(max(max(yNW, yN), max(yNE, yW)), max(max(yC, yE), max(ySW, max(yS, ySE))));
+
+    float pN = luma(texture2D(uPrevFilteredTex, vTexCoord - ty).rgb);
+    float pS = luma(texture2D(uPrevFilteredTex, vTexCoord + ty).rgb);
+    float pW = luma(texture2D(uPrevFilteredTex, vTexCoord - tx).rgb);
+    float pE = luma(texture2D(uPrevFilteredTex, vTexCoord + tx).rgb);
+    float yP = luma(p);
+
+    vec3 dv = abs(c - p);
+    float dC = max(dv.r, max(dv.g, dv.b));
+    float dX = 0.25 * (abs(yN - pN) + abs(yS - pS) + abs(yW - pW) + abs(yE - pE));
+    float motion = max(dC, 2.0 * dX);
+
+    const float clampPad = 1.5 / 255.0;
+    float excess = max((nbMin - clampPad) - yP, yP - (nbMax + clampPad));
+    float gClamp = smoothstep(0.0, 1.0 / 255.0, excess);
+    float gMotion = smoothstep(2.5 / 255.0, 4.0 / 255.0, motion);
+    float gate = max(gMotion, gClamp);
+
+    float busy = clamp((nbMax - nbMin) * (255.0 / 24.0), 0.0, 1.0);
+    float sigma = (2.0 / 255.0) * (1.0 + 0.5 * busy);
+    float r = dC / sigma;
+    float wCur = max(0.15, 1.0 - exp(-r * r));
+    wCur = mix(wCur, 1.0, gate);
+
+    vec3 f = mix(p, c, wCur);
+    const float maxErr = 2.5 / 255.0;
+    f = clamp(f, c - maxErr, c + maxErr);
+    gl_FragColor = vec4(f, 1.0);
+}
+""".trimIndent()
+
+// Pass 4: Blit + Prompt 6 (1-sample TPDF IGN +-0.50 LSB monochrome dither into MediaCodec Surface).
+private val BLIT_DITHER_FRAGMENT_SHADER = """
+precision highp float;
+
 varying vec2 vTexCoord;
 uniform sampler2D sTex;
+uniform float uFrame;
+
+float ign(vec2 p) {
+    float f = mod(uFrame, 64.0) * 5.588238;
+    return fract(52.9829189 * fract(dot(p + vec2(f), vec2(0.06711056, 0.00583715))));
+}
+
+float triRemap(float u) {
+    float s = 2.0 * u - 1.0;
+    return sign(s) * (1.0 - sqrt(max(0.0, 1.0 - abs(s))));
+}
+
 void main() {
-    gl_FragColor = texture2D(sTex, vTexCoord);
+    vec3 col = texture2D(sTex, vTexCoord).rgb;
+    float d = 0.50 * triRemap(ign(floor(gl_FragCoord.xy)));
+    col = clamp(col + vec3(d / 255.0), 0.0, 1.0);
+    gl_FragColor = vec4(col, 1.0);
 }
 """.trimIndent()
 
@@ -965,7 +1285,7 @@ private class PassthroughAudioSource(context: Context, uri: Uri, trackIndex: Int
     override fun release() {
         try {
             extractor.release()
-        } catch (ignored: Exception) {
+        } catch (_: Exception) {
         }
     }
 }
@@ -1173,11 +1493,11 @@ private class StereoAacTranscoder(
             val startUs = if (basePtsUs >= 0L) basePtsUs else firstSampleUs
             return BufferedAudioSource(finalFormat, startUs, samples)
         } finally {
-            try { decoder?.stop() } catch (ignored: Exception) {}
-            try { decoder?.release() } catch (ignored: Exception) {}
-            try { encoder?.stop() } catch (ignored: Exception) {}
-            try { encoder?.release() } catch (ignored: Exception) {}
-            try { extractor.release() } catch (ignored: Exception) {}
+            try { decoder?.stop() } catch (_: Exception) {}
+            try { decoder?.release() } catch (_: Exception) {}
+            try { encoder?.stop() } catch (_: Exception) {}
+            try { encoder?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
         }
     }
 
@@ -1342,6 +1662,7 @@ private class TranscodeSession(
 ) {
 
     private companion object {
+        const val TAG = "SnapHD-v6"
         const val TIMEOUT_US = 10_000L
         const val MAX_IDLE_LOOPS = 1_000
         const val FRAME_WAIT_SECONDS = 5L
@@ -1367,8 +1688,10 @@ private class TranscodeSession(
     private var halfHeight = 960
     private var quarterWidth = 270
     private var quarterHeight = 480
+    private var eighthWidth = 135
+    private var eighthHeight = 240
     private var outFps = 60
-    private var bitRate = 16_000_000
+    private var bitRate = 22_000_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -1405,8 +1728,11 @@ private class TranscodeSession(
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private var preSdrProgram = 0
-    private var downProgram = 0
+    private var pyrInitProgram = 0
+    private var pyrDownProgram = 0
+    private var wienerHProgram = 0
     private var clarityProgram = 0
+    private var temporalProgram = 0
     private var blitProgram = 0
 
     private var oesTextureId = 0
@@ -1416,6 +1742,12 @@ private class TranscodeSession(
     private var halfTex = 0
     private var quarterFbo = 0
     private var quarterTex = 0
+    private var eighthFbo = 0
+    private var eighthTex = 0
+    private var wienerHFbo = 0
+    private var wienerHTex = 0
+    private var workFbo = 0
+    private var workTex = 0
     private val pingFbos = IntArray(2)
     private val pingTexs = IntArray(2)
     private var pingIdx = 0
@@ -1432,26 +1764,43 @@ private class TranscodeSession(
     private var pUvMinLoc = 0
     private var pUvMaxLoc = 0
 
-    private var dPositionLoc = 0
-    private var dTexCoordLoc = 0
-    private var dSrcLoc = 0
-    private var dSrcTexelLoc = 0
+    private var piPositionLoc = 0
+    private var piTexCoordLoc = 0
+    private var piSrcLoc = 0
+    private var piInvSrcSizeLoc = 0
+
+    private var pdPositionLoc = 0
+    private var pdTexCoordLoc = 0
+    private var pdChildLoc = 0
+    private var pdInvChildSizeLoc = 0
+
+    private var whPositionLoc = 0
+    private var whTexCoordLoc = 0
+    private var whSrcLoc = 0
+    private var whTexelLoc = 0
 
     private var cPositionLoc = 0
     private var cTexCoordLoc = 0
     private var cFullLoc = 0
+    private var cWienerHLoc = 0
     private var cHalfLoc = 0
     private var cQuarterLoc = 0
-    private var cPrevTexLoc = 0
-    private var cHasPrevLoc = 0
+    private var cEighthLoc = 0
     private var cTexelLoc = 0
-    private var cInvOutSizeLoc = 0
     private var cColorModeLoc = 0
     private var cTargetModeLoc = 0
+
+    private var tPositionLoc = 0
+    private var tTexCoordLoc = 0
+    private var tCurrentLoc = 0
+    private var tPrevLoc = 0
+    private var tTexelLoc = 0
+    private var tHistoryValidLoc = 0
 
     private var bPositionLoc = 0
     private var bTexCoordLoc = 0
     private var bTexLoc = 0
+    private var bFrameLoc = 0
 
     private val quadVertices = GlUtil.createFloatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     private val quadTexCoords = GlUtil.createFloatBuffer(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
@@ -1505,7 +1854,7 @@ private class TranscodeSession(
             }
             if (total <= 0L) return 60
             return if (fast * 2L >= total) 60 else 30
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             return 60
         } finally {
             try { ex.release() } catch (_: Exception) {}
@@ -1578,6 +1927,8 @@ private class TranscodeSession(
         halfHeight = ((outHeight + 1) / 2).coerceAtLeast(1)
         quarterWidth = ((halfWidth + 1) / 2).coerceAtLeast(1)
         quarterHeight = ((halfHeight + 1) / 2).coerceAtLeast(1)
+        eighthWidth = ((quarterWidth + 1) / 2).coerceAtLeast(1)
+        eighthHeight = ((quarterHeight + 1) / 2).coerceAtLeast(1)
 
         Matrix.setIdentityM(mvpMatrix, 0)
         Matrix.setIdentityM(texMatrix, 0)
@@ -1590,10 +1941,13 @@ private class TranscodeSession(
             options.targetFps >= 60 -> 60
             else -> 30
         }
+
+        // Prompt 10: Streak uses 22 Mbps H.264 High L4.2 to avoid double-HEVC SAO smoothing;
+        // Story 4K uses 40 Mbps HEVC Main L5.1.
         bitRate = if (isStory4k && maxOf(outWidth, outHeight) > 2200) {
             if (outFps == 60) 40_000_000 else 25_000_000
         } else {
-            if (outFps == 60) 16_000_000 else 11_000_000
+            if (outFps == 60) 22_000_000 else 14_000_000
         }
     }
 
@@ -1709,12 +2063,16 @@ private class TranscodeSession(
         val uri = outputUri ?: return
         try {
             context.contentResolver.delete(uri, null, null)
-        } catch (ignored: Exception) {
+        } catch (_: Exception) {
         }
         outputUri = null
     }
 
-    private fun buildEncoderFormat(mime: String, advanced: Boolean): MediaFormat {
+    private fun buildEncoderFormat(
+        mime: String,
+        advanced: Boolean,
+        info: MediaCodecInfo? = null
+    ): MediaFormat {
         val f = MediaFormat.createVideoFormat(mime, outWidth, outHeight)
         f.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
@@ -1752,12 +2110,42 @@ private class TranscodeSession(
                 }
                 f.setInteger(MediaFormat.KEY_LEVEL, level)
             }
+            // Prompt 11: Non-Realtime priority + exact operating rate + QTI defensive probe
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
+            f.setInteger(MediaFormat.KEY_OPERATING_RATE, outFps)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
+            if (info != null && isQualcommCodec(info.name)) {
+                applyQtiQualityKeys(info, mime, f)
+            }
         }
         return f
+    }
+
+    private fun applyQtiQualityKeys(info: MediaCodecInfo, mime: String, format: MediaFormat) {
+        try {
+            val caps = info.getCapabilitiesForType(mime) ?: return
+            val def = caps.defaultFormat ?: return
+            // Disable content-adaptive smearing and LTR frames to preserve fine micro-grain
+            val camKey = "vendor.qti-ext-enc-content-adaptive-mode.value"
+            if (def.containsKey(camKey)) {
+                format.setInteger(camKey, 0)
+            }
+            val ltrKey = "vendor.qti-ext-enc-ltr-count.num-ltr-frames"
+            if (def.containsKey(ltrKey)) {
+                format.setInteger(ltrKey, 0)
+            }
+            val bKey = "vendor.qti-ext-enc-intra-period.n-bframes"
+            if (def.containsKey(bKey)) {
+                format.setInteger(bKey, 0)
+            }
+            if (Log.isLoggable(TAG, Log.DEBUG)) {
+                val qtiKeys = def.keys.filter { it.startsWith("vendor.qti-ext-enc-") }
+                Log.d(TAG, "Supported QTI keys on ${info.name}: $qtiKeys")
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun isHardwareEncoderInfo(info: MediaCodecInfo): Boolean {
@@ -1770,7 +2158,14 @@ private class TranscodeSession(
     }
 
     private fun createEncoder() {
-        val mimesToTry = listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+        // Prompt 10: Streak uses AVC High L4.2 @ 22 Mbps first to eliminate Double-HEVC SAO;
+        // Story 4K uses HEVC Main L5.1 @ 40 Mbps first.
+        val mimesToTry = if (options.outputTarget == OutputTarget.STORY_4K) {
+            listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+        } else {
+            listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
+        }
+
         val allInfos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
             .filter { isHardwareEncoderInfo(it) }
             .sortedBy { if (isQualcommCodec(it.name)) 0 else 1 }
@@ -1784,17 +2179,17 @@ private class TranscodeSession(
                 try {
                     codec = MediaCodec.createByCodecName(info.name)
                     try {
-                        codec.configure(buildEncoderFormat(mime, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    } catch (e: Exception) {
+                        codec.configure(buildEncoderFormat(mime, true, info), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    } catch (_: Exception) {
                         codec.reset()
-                        codec.configure(buildEncoderFormat(mime, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        codec.configure(buildEncoderFormat(mime, false, info), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     }
                     val surface = codec.createInputSurface()
                     codec.start()
                     encoder = codec
                     encoderInputSurface = surface
                     return
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     try { codec?.release() } catch (_: Exception) {}
                 }
             }
@@ -1804,7 +2199,7 @@ private class TranscodeSession(
         var fallback = MediaCodec.createEncoderByType(fallbackMime)
         try {
             fallback.configure(buildEncoderFormat(fallbackMime, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             fallback.release()
             fallback = MediaCodec.createEncoderByType(fallbackMime)
             fallback.configure(buildEncoderFormat(fallbackMime, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -1922,29 +2317,49 @@ private class TranscodeSession(
         pUvMinLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMin")
         pUvMaxLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMax")
 
-        downProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, PYRAMID_DOWN_FRAGMENT_SHADER)
-        dPositionLoc = GLES20.glGetAttribLocation(downProgram, "aPosition")
-        dTexCoordLoc = GLES20.glGetAttribLocation(downProgram, "aTextureCoord")
-        dSrcLoc = GLES20.glGetUniformLocation(downProgram, "uSrc")
-        dSrcTexelLoc = GLES20.glGetUniformLocation(downProgram, "uSrcTexel")
+        pyrInitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, PYRAMID_MV_INIT_SHADER)
+        piPositionLoc = GLES20.glGetAttribLocation(pyrInitProgram, "aPosition")
+        piTexCoordLoc = GLES20.glGetAttribLocation(pyrInitProgram, "aTextureCoord")
+        piSrcLoc = GLES20.glGetUniformLocation(pyrInitProgram, "uSrc")
+        piInvSrcSizeLoc = GLES20.glGetUniformLocation(pyrInitProgram, "uInvSrcSize")
 
-        clarityProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, CLARITY_FRAGMENT_SHADER)
+        pyrDownProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, PYRAMID_MV_DOWN_SHADER)
+        pdPositionLoc = GLES20.glGetAttribLocation(pyrDownProgram, "aPosition")
+        pdTexCoordLoc = GLES20.glGetAttribLocation(pyrDownProgram, "aTextureCoord")
+        pdChildLoc = GLES20.glGetUniformLocation(pyrDownProgram, "uChild")
+        pdInvChildSizeLoc = GLES20.glGetUniformLocation(pyrDownProgram, "uInvChildSize")
+
+        wienerHProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, WIENER_H_FRAGMENT_SHADER)
+        whPositionLoc = GLES20.glGetAttribLocation(wienerHProgram, "aPosition")
+        whTexCoordLoc = GLES20.glGetAttribLocation(wienerHProgram, "aTextureCoord")
+        whSrcLoc = GLES20.glGetUniformLocation(wienerHProgram, "uSrc")
+        whTexelLoc = GLES20.glGetUniformLocation(wienerHProgram, "uTexel")
+
+        clarityProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, UNIFIED_CLARITY_SHADER)
         cPositionLoc = GLES20.glGetAttribLocation(clarityProgram, "aPosition")
         cTexCoordLoc = GLES20.glGetAttribLocation(clarityProgram, "aTextureCoord")
         cFullLoc = GLES20.glGetUniformLocation(clarityProgram, "uFull")
+        cWienerHLoc = GLES20.glGetUniformLocation(clarityProgram, "uWienerH")
         cHalfLoc = GLES20.glGetUniformLocation(clarityProgram, "uHalf")
         cQuarterLoc = GLES20.glGetUniformLocation(clarityProgram, "uQuarter")
-        cPrevTexLoc = GLES20.glGetUniformLocation(clarityProgram, "uPrevTex")
-        cHasPrevLoc = GLES20.glGetUniformLocation(clarityProgram, "uHasPrev")
+        cEighthLoc = GLES20.glGetUniformLocation(clarityProgram, "uEighth")
         cTexelLoc = GLES20.glGetUniformLocation(clarityProgram, "uTexel")
-        cInvOutSizeLoc = GLES20.glGetUniformLocation(clarityProgram, "uInvOutSize")
         cColorModeLoc = GLES20.glGetUniformLocation(clarityProgram, "uColorMode")
         cTargetModeLoc = GLES20.glGetUniformLocation(clarityProgram, "uTargetMode")
 
-        blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
+        temporalProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, TEMPORAL_STABILIZER_SHADER)
+        tPositionLoc = GLES20.glGetAttribLocation(temporalProgram, "aPosition")
+        tTexCoordLoc = GLES20.glGetAttribLocation(temporalProgram, "aTextureCoord")
+        tCurrentLoc = GLES20.glGetUniformLocation(temporalProgram, "uCurrentTex")
+        tPrevLoc = GLES20.glGetUniformLocation(temporalProgram, "uPrevFilteredTex")
+        tTexelLoc = GLES20.glGetUniformLocation(temporalProgram, "uTexel")
+        tHistoryValidLoc = GLES20.glGetUniformLocation(temporalProgram, "uHistoryValid")
+
+        blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_DITHER_FRAGMENT_SHADER)
         bPositionLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
         bTexCoordLoc = GLES20.glGetAttribLocation(blitProgram, "aTextureCoord")
         bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
+        bFrameLoc = GLES20.glGetUniformLocation(blitProgram, "uFrame")
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -1956,16 +2371,22 @@ private class TranscodeSession(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
         val sdrTarget = createFboTarget(outWidth, outHeight, GLES20.GL_LINEAR)
-        sdrFbo = sdrTarget.first
-        sdrTex = sdrTarget.second
+        sdrFbo = sdrTarget.first; sdrTex = sdrTarget.second
 
         val halfTarget = createFboTarget(halfWidth, halfHeight, GLES20.GL_LINEAR)
-        halfFbo = halfTarget.first
-        halfTex = halfTarget.second
+        halfFbo = halfTarget.first; halfTex = halfTarget.second
 
         val quarterTarget = createFboTarget(quarterWidth, quarterHeight, GLES20.GL_LINEAR)
-        quarterFbo = quarterTarget.first
-        quarterTex = quarterTarget.second
+        quarterFbo = quarterTarget.first; quarterTex = quarterTarget.second
+
+        val eighthTarget = createFboTarget(eighthWidth, eighthHeight, GLES20.GL_LINEAR)
+        eighthFbo = eighthTarget.first; eighthTex = eighthTarget.second
+
+        val wienerTarget = createFboTarget(outWidth, outHeight, GLES20.GL_NEAREST)
+        wienerHFbo = wienerTarget.first; wienerHTex = wienerTarget.second
+
+        val workTarget = createFboTarget(outWidth, outHeight, GLES20.GL_NEAREST)
+        workFbo = workTarget.first; workTex = workTarget.second
 
         for (i in 0 until 2) {
             val pTarget = createFboTarget(outWidth, outHeight, GLES20.GL_NEAREST)
@@ -2015,6 +2436,8 @@ private class TranscodeSession(
 
     private fun drawColorPass() {
         val prevIdx = 1 - pingIdx
+        val invW = 1f / outWidth.toFloat()
+        val invH = 1f / outHeight.toFloat()
 
         // Pass 0: External OES -> upright SDR BT.709 FBO (sdrFbo)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sdrFbo)
@@ -2038,62 +2461,102 @@ private class TranscodeSession(
         drawQuad(pPositionLoc, pTexCoordLoc)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
+        // Pass 1: Self-Guided (mean, var) Pyramid (only needed for SNAPHD_VIVID)
         if (options.colorPreset.glMode != 0) {
-            // Pass 1a: full -> half
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, halfFbo)
             GLES20.glViewport(0, 0, halfWidth, halfHeight)
-            GLES20.glUseProgram(downProgram)
+            GLES20.glUseProgram(pyrInitProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sdrTex)
-            GLES20.glUniform1i(dSrcLoc, 0)
-            GLES20.glUniform2f(dSrcTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
-            drawQuad(dPositionLoc, dTexCoordLoc)
+            GLES20.glUniform1i(piSrcLoc, 0)
+            GLES20.glUniform2f(piInvSrcSizeLoc, invW, invH)
+            drawQuad(piPositionLoc, piTexCoordLoc)
 
-            // Pass 1b: half -> quarter
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, quarterFbo)
             GLES20.glViewport(0, 0, quarterWidth, quarterHeight)
+            GLES20.glUseProgram(pyrDownProgram)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, halfTex)
-            GLES20.glUniform1i(dSrcLoc, 0)
-            GLES20.glUniform2f(dSrcTexelLoc, 1f / halfWidth.toFloat(), 1f / halfHeight.toFloat())
-            drawQuad(dPositionLoc, dTexCoordLoc)
+            GLES20.glUniform1i(pdChildLoc, 0)
+            GLES20.glUniform2f(pdInvChildSizeLoc, 1f / halfWidth.toFloat(), 1f / halfHeight.toFloat())
+            drawQuad(pdPositionLoc, pdTexCoordLoc)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, eighthFbo)
+            GLES20.glViewport(0, 0, eighthWidth, eighthHeight)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quarterTex)
+            GLES20.glUniform1i(pdChildLoc, 0)
+            GLES20.glUniform2f(pdInvChildSizeLoc, 1f / quarterWidth.toFloat(), 1f / quarterHeight.toFloat())
+            drawQuad(pdPositionLoc, pdTexCoordLoc)
         }
 
-        // Pass 2: Hybrid v5 clarity + grade -> pingFbos[pingIdx]
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[pingIdx])
+        // Pass 2A: Wiener 7-tap Horizontal (needed for STREAK_1080P)
+        if (options.outputTarget == OutputTarget.STREAK_1080P) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, wienerHFbo)
+            GLES20.glViewport(0, 0, outWidth, outHeight)
+            GLES20.glUseProgram(wienerHProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sdrTex)
+            GLES20.glUniform1i(whSrcLoc, 0)
+            GLES20.glUniform2f(whTexelLoc, invW, invH)
+            drawQuad(whPositionLoc, whTexCoordLoc)
+        }
+
+        // Pass 2B: Unified Clarity + 3D Pop + Skin/4:2:0 + OKLab/HK -> workFbo
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, workFbo)
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(clarityProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sdrTex)
         GLES20.glUniform1i(cFullLoc, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, halfTex)
-        GLES20.glUniform1i(cHalfLoc, 1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, wienerHTex)
+        GLES20.glUniform1i(cWienerHLoc, 1)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quarterTex)
-        GLES20.glUniform1i(cQuarterLoc, 2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, halfTex)
+        GLES20.glUniform1i(cHalfLoc, 2)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[prevIdx])
-        GLES20.glUniform1i(cPrevTexLoc, 3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quarterTex)
+        GLES20.glUniform1i(cQuarterLoc, 3)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE4)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, eighthTex)
+        GLES20.glUniform1i(cEighthLoc, 4)
 
-        GLES20.glUniform1i(cHasPrevLoc, if (hasPrevFrame) 1 else 0)
-        GLES20.glUniform2f(cTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
-        GLES20.glUniform2f(cInvOutSizeLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
+        GLES20.glUniform2f(cTexelLoc, invW, invH)
         GLES20.glUniform1i(cColorModeLoc, options.colorPreset.glMode)
         GLES20.glUniform1i(cTargetModeLoc, options.outputTarget.glTarget)
         drawQuad(cPositionLoc, cTexCoordLoc)
 
-        for (u in 3 downTo 0) {
+        for (u in 4 downTo 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + u)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         }
 
-        // Pass 3: Blit pingTexs[pingIdx] -> encoder Surface (FBO 0)
+        // Pass 3: 14-tap Temporal Shimmer Stabilizer -> pingFbos[pingIdx] (dither-free history)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, pingFbos[pingIdx])
+        GLES20.glViewport(0, 0, outWidth, outHeight)
+        GLES20.glUseProgram(temporalProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, workTex)
+        GLES20.glUniform1i(tCurrentLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[prevIdx])
+        GLES20.glUniform1i(tPrevLoc, 1)
+        GLES20.glUniform2f(tTexelLoc, invW, invH)
+        GLES20.glUniform1f(tHistoryValidLoc, if (hasPrevFrame) 1f else 0f)
+        drawQuad(tPositionLoc, tTexCoordLoc)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+
+        // Pass 4: Blit + 1-sample TPDF IGN +-0.50 LSB Dither -> encoder Surface (FBO 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(blitProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pingTexs[pingIdx])
         GLES20.glUniform1i(bTexLoc, 0)
+        GLES20.glUniform1f(bFrameLoc, emittedFrames.toFloat())
         drawQuad(bPositionLoc, bTexCoordLoc)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
@@ -2121,7 +2584,7 @@ private class TranscodeSession(
             if (src.containsKey(key)) {
                 try {
                     clean.setInteger(key, src.getInteger(key))
-                } catch (ignored: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -2207,19 +2670,19 @@ private class TranscodeSession(
             } ?: continue
             val capabilities = try {
                 info.getCapabilitiesForType(normalizedMime)
-            } catch (e: IllegalArgumentException) {
+            } catch (_: IllegalArgumentException) {
                 continue
             }
             inputFormat.setString(MediaFormat.KEY_MIME, normalizedMime)
             val supported = try {
                 capabilities.isFormatSupported(inputFormat)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 false
             }
             if (!supported) continue
             try {
                 return MediaCodec.createByCodecName(info.name)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
         }
 
@@ -2231,7 +2694,7 @@ private class TranscodeSession(
                     return codec
                 }
                 codec.release()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
         }
 
@@ -2349,21 +2812,24 @@ private class TranscodeSession(
     }
 
     private fun releaseAll() {
-        try { frameThread?.quitSafely() } catch (ignored: Exception) {}
-        try { frameThread?.join(500) } catch (ignored: Exception) {}
+        try { frameThread?.quitSafely() } catch (_: Exception) {}
+        try { frameThread?.join(500) } catch (_: Exception) {}
         frameThread = null
 
-        try { decoder?.stop() } catch (ignored: Exception) {}
-        try { decoder?.release() } catch (ignored: Exception) {}
+        try { decoder?.stop() } catch (_: Exception) {}
+        try { decoder?.release() } catch (_: Exception) {}
         decoder = null
-        try { encoder?.stop() } catch (ignored: Exception) {}
-        try { encoder?.release() } catch (ignored: Exception) {}
+        try { encoder?.stop() } catch (_: Exception) {}
+        try { encoder?.release() } catch (_: Exception) {}
         encoder = null
 
         try {
             if (preSdrProgram != 0) GLES20.glDeleteProgram(preSdrProgram)
-            if (downProgram != 0) GLES20.glDeleteProgram(downProgram)
+            if (pyrInitProgram != 0) GLES20.glDeleteProgram(pyrInitProgram)
+            if (pyrDownProgram != 0) GLES20.glDeleteProgram(pyrDownProgram)
+            if (wienerHProgram != 0) GLES20.glDeleteProgram(wienerHProgram)
             if (clarityProgram != 0) GLES20.glDeleteProgram(clarityProgram)
+            if (temporalProgram != 0) GLES20.glDeleteProgram(temporalProgram)
             if (blitProgram != 0) GLES20.glDeleteProgram(blitProgram)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
             if (sdrFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(sdrFbo), 0)
@@ -2372,20 +2838,29 @@ private class TranscodeSession(
             if (halfTex != 0) GLES20.glDeleteTextures(1, intArrayOf(halfTex), 0)
             if (quarterFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(quarterFbo), 0)
             if (quarterTex != 0) GLES20.glDeleteTextures(1, intArrayOf(quarterTex), 0)
+            if (eighthFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(eighthFbo), 0)
+            if (eighthTex != 0) GLES20.glDeleteTextures(1, intArrayOf(eighthTex), 0)
+            if (wienerHFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(wienerHFbo), 0)
+            if (wienerHTex != 0) GLES20.glDeleteTextures(1, intArrayOf(wienerHTex), 0)
+            if (workFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(workFbo), 0)
+            if (workTex != 0) GLES20.glDeleteTextures(1, intArrayOf(workTex), 0)
             GLES20.glDeleteFramebuffers(2, pingFbos, 0)
             GLES20.glDeleteTextures(2, pingTexs, 0)
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         preSdrProgram = 0
-        downProgram = 0
+        pyrInitProgram = 0
+        pyrDownProgram = 0
+        wienerHProgram = 0
         clarityProgram = 0
+        temporalProgram = 0
         blitProgram = 0
         oesTextureId = 0
-        sdrFbo = 0
-        sdrTex = 0
-        halfFbo = 0
-        halfTex = 0
-        quarterFbo = 0
-        quarterTex = 0
+        sdrFbo = 0; sdrTex = 0
+        halfFbo = 0; halfTex = 0
+        quarterFbo = 0; quarterTex = 0
+        eighthFbo = 0; eighthTex = 0
+        wienerHFbo = 0; wienerHTex = 0
+        workFbo = 0; workTex = 0
 
         try {
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -2397,27 +2872,28 @@ private class TranscodeSession(
                 EGL14.eglReleaseThread()
                 EGL14.eglTerminate(eglDisplay)
             }
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT
         eglSurface = EGL14.EGL_NO_SURFACE
 
-        try { decoderSurface?.release() } catch (ignored: Exception) {}
+        try { decoderSurface?.release() } catch (_: Exception) {}
         decoderSurface = null
-        try { surfaceTexture?.release() } catch (ignored: Exception) {}
+        try { surfaceTexture?.release() } catch (_: Exception) {}
         surfaceTexture = null
-        try { encoderInputSurface?.release() } catch (ignored: Exception) {}
+        try { encoderInputSurface?.release() } catch (_: Exception) {}
         encoderInputSurface = null
 
-        try { if (muxerStarted) muxer?.stop() } catch (ignored: Exception) {}
+        try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
         muxerStarted = false
-        try { muxer?.release() } catch (ignored: Exception) {}
+        try { muxer?.release() } catch (_: Exception) {}
         muxer = null
-        try { outputPfd?.close() } catch (ignored: Exception) {}
+        try { outputPfd?.close() } catch (_: Exception) {}
         outputPfd = null
-        try { videoExtractor?.release() } catch (ignored: Exception) {}
+        try { videoExtractor?.release() } catch (_: Exception) {}
         videoExtractor = null
         audioSource?.release()
         audioSource = null
     }
 }
+```
