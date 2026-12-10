@@ -1423,7 +1423,7 @@ const float P4_FLAT_LO = 0.60;
 const float P4_FLAT_HI = 2.20;
 const float P4_CORE = 0.02;
 const float K_SHADOW_MC = 0.08;
-const float K_MAX_DC = 0.012;
+const float K_MAX_DC = 0.030;
 
 float jndLuma(float L) {
     L = clamp(L, 0.0, 1.0);
@@ -1467,8 +1467,9 @@ float adaptiveLumaGrade(float L, float lumaBlur, float sigma, float microContras
     float mcGain = microContrast * midMask + K_SHADOW_MC * win;
     float g = mix(-P4_CORE, mcGain, w);
 
+    float sCurve = 0.22 * L * (1.0 - L) * (L - 0.45);
     float lift = shadowLift * win * smoothstep(0.02, 0.07, L);
-    float dY = detail * g + L * lift;
+    float dY = detail * g + L * lift + sCurve;
     return clamp(L + limitDelta(dY, L), 0.0, 1.0);
 }
 
@@ -1592,7 +1593,7 @@ void main() {
         vec3 lab = linearToOKLab(rgbLin);
         float C = length(lab.yz);
         float neutral = smoothstep(0.015, 0.05, C);
-        float lowSat = 1.0 - smoothstep(0.03, 0.14, C);
+        float lowSat = 1.0 - smoothstep(0.04, 0.22, C);
         float lumaM = smoothstep(0.12, 0.30, lab.x) * (1.0 - smoothstep(0.88, 0.97, lab.x));
         float skinKeep = 1.0 - 0.90 * skinWeight(lab);
         float gain = uVibrancy * neutral * lowSat * lumaM * skinKeep;
@@ -3304,9 +3305,9 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.24f else 0.18f)
         GLES20.glUniform1f(cgSigma0Loc, 0.10f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.28f else 0.18f)
-        GLES20.glUniform1f(cgVibLoc, 0.14f)
-        GLES20.glUniform1f(cgShadowLoc, 0.10f)
+        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.36f else 0.24f)
+        GLES20.glUniform1f(cgVibLoc, 0.34f)
+        GLES20.glUniform1f(cgShadowLoc, 0.14f)
         drawQuad(cgPosLoc, cgTexLoc)
 
         // Pass 5: 3x3 Patch SSIM + YCoCg Variance Clipping Temporal Stabilizer -> currPingName
