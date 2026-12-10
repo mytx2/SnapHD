@@ -235,7 +235,7 @@ class VideoOptimizer(context: Context) {
 
 private object Mp4FastStart {
 
-    private const val MAX_FASTSTART_BYTES = 160L * 1024L * 1024L
+    private const val MAX_FASTSTART_BYTES = 512L * 1024L * 1024L
 
     private data class AtomInfo(
         val type: String,
@@ -949,6 +949,7 @@ private class FboPool(private val plan: FboAliasPlan) {
                 GLES30.GL_TEXTURE_2D, tex[s], 0
             )
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                Log.w("SnapHD-v8", "FBO fell back to RGBA8 for ${w}x${h}")
                 GLES30.glTexImage2D(
                     GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
                     GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
@@ -1182,6 +1183,58 @@ void main() {
 }
 """.trimIndent()
 
+// Separable 7-Tap Linear-Light Wiener Pre-Filter (STREAK_1080P SNAPHD_VIVID: G0 -> WTmp -> G0W).
+private val WIENER_7TAP_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uSrcTex;
+uniform sampler2D uOrigTex;
+uniform ivec2 uAxis;     // (1, 0) for H-pass, (0, 1) for V-pass
+uniform int uUseLimit;   // 0 = raw RGBA16F H-pass, 1 = headroom-limited V-pass
+out vec4 fragColor;
+
+const float W_C0 =  0.8555550;
+const float W_C1 =  0.3685577;
+const float W_C2 = -0.2020387;
+const float W_C3 = -0.0942965;
+const float W_ROOM_SOFT = 0.005;
+
+vec3 limitDeltaWiener(vec3 delta, vec3 base) {
+    vec3 room = mix(base, vec3(1.0) - base, greaterThanEqual(delta, vec3(0.0)));
+    room = max(room, vec3(0.0)) + W_ROOM_SOFT;
+    vec3 safe = max(room, vec3(1.0e-5));
+    return sign(delta) * room * (1.0 - exp(-abs(delta) / safe));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    ivec2 maxCoord = textureSize(uSrcTex, 0) - 1;
+
+    vec4 c0  = texelFetch(uSrcTex, clamp(coord,             ivec2(0), maxCoord), 0);
+    vec3 cm1 = texelFetch(uSrcTex, clamp(coord -     uAxis, ivec2(0), maxCoord), 0).rgb;
+    vec3 cp1 = texelFetch(uSrcTex, clamp(coord +     uAxis, ivec2(0), maxCoord), 0).rgb;
+    vec3 cm2 = texelFetch(uSrcTex, clamp(coord - 2 * uAxis, ivec2(0), maxCoord), 0).rgb;
+    vec3 cp2 = texelFetch(uSrcTex, clamp(coord + 2 * uAxis, ivec2(0), maxCoord), 0).rgb;
+    vec3 cm3 = texelFetch(uSrcTex, clamp(coord - 3 * uAxis, ivec2(0), maxCoord), 0).rgb;
+    vec3 cp3 = texelFetch(uSrcTex, clamp(coord + 3 * uAxis, ivec2(0), maxCoord), 0).rgb;
+
+    vec3 filtered = W_C0 * c0.rgb
+                  + W_C1 * (cm1 + cp1)
+                  + W_C2 * (cm2 + cp2)
+                  + W_C3 * (cm3 + cp3);
+
+    if (uUseLimit > 0) {
+        ivec2 maxOrig = textureSize(uOrigTex, 0) - 1;
+        vec3 orig = clamp(texelFetch(uOrigTex, clamp(coord, ivec2(0), maxOrig), 0).rgb, 0.0, 1.0);
+        filtered = clamp(orig + limitDeltaWiener(filtered - orig, orig), 0.0, 1.0);
+    }
+
+    fragColor = vec4(filtered, c0.a);
+}
+""".trimIndent()
+
 // Pass 1: Separable 5-tap Burt-Adelson Reduce (G_k -> G_{k+1} via H then V) in RGBA16F.
 private val PYR_REDUCE_SHADER = """
 #version 300 es
@@ -1396,7 +1449,7 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 4: R0 Reconstruct + Chou-Li JND Micro-Contrast + Multiplicative Shadow Recovery + Skin-Safe OKLab Vibrancy (Linear-Light Output).
+// Pass 4: R0 Reconstruct + Chou-Li JND Micro-Contrast + Multiplicative Shadow Recovery + Gamut-Aware HK OKLab Vibrancy.
 private val CLARITY_GRADE_SHADER = """
 #version 300 es
 precision highp float;
@@ -1423,7 +1476,8 @@ const float P4_FLAT_LO = 0.60;
 const float P4_FLAT_HI = 2.20;
 const float P4_CORE = 0.02;
 const float K_SHADOW_MC = 0.08;
-const float K_MAX_DC = 0.030;
+const float K_MAX_DC = 0.052;
+const float K_HK_GAIN = 0.52;
 
 float jndLuma(float L) {
     L = clamp(L, 0.0, 1.0);
@@ -1497,7 +1551,7 @@ float lumaGamAt(ivec2 c, ivec2 max0) {
     vec3 baseN = expandPolyphase(uR1Tex, c);
     vec3 l0N = texelFetch(uL0Tex, clamp(c, ivec2(0), max0), 0).rgb;
     float yLin = clamp(dot(baseN + l0N, LUMA709), 0.0, 1.0);
-    return pow(max(yLin, 1e-5), 1.0 / 2.2);
+    return pow(max(yLin, 1.0e-5), 1.0 / 2.2);
 }
 
 vec3 sgnCbrt(vec3 v) {
@@ -1539,10 +1593,10 @@ float skinWeight(vec3 lab) {
     return hue * chr * lit;
 }
 
-vec3 gamutClipOKLab(vec3 lab) {
+float gamutClipScaleOKLab(vec3 lab) {
     vec3 rgb = okLabToLinear(lab);
     if (all(greaterThanEqual(rgb, vec3(0.0))) && all(lessThanEqual(rgb, vec3(1.0)))) {
-        return rgb;
+        return 1.0;
     }
     float lo = 0.0;
     float hi = 1.0;
@@ -1552,7 +1606,12 @@ vec3 gamutClipOKLab(vec3 lab) {
         bool inGamut = all(greaterThanEqual(testRGB, vec3(0.0))) && all(lessThanEqual(testRGB, vec3(1.0)));
         if (inGamut) lo = mid; else hi = mid;
     }
-    return clamp(okLabToLinear(vec3(lab.x, lab.y * lo, lab.z * lo)), 0.0, 1.0);
+    return lo;
+}
+
+vec3 gamutClipOKLab(vec3 lab) {
+    float s = gamutClipScaleOKLab(lab);
+    return clamp(okLabToLinear(vec3(lab.x, lab.y * s, lab.z * s)), 0.0, 1.0);
 }
 
 void main() {
@@ -1562,19 +1621,18 @@ void main() {
     vec3 base = expandPolyphase(uR1Tex, coord);
 
     float d0 = dot(l0.rgb, LUMA709);
-    float yPerc = sqrt(max(dot(base, LUMA709), 1e-5));
+    float yPerc = sqrt(max(dot(base, LUMA709), 1.0e-5));
     float noiseGate = smoothstep(uNoiseFloor, 2.5 * uNoiseFloor, abs(d0));
     float lumMask = smoothstep(0.03, 0.15, yPerc) * smoothstep(0.97, 0.80, yPerc);
-    float u = abs(d0) / max(uSigmaR0, 1e-5);
+    float u = abs(d0) / max(uSigmaR0, 1.0e-5);
     float phi = (u < 1.0) ? (1.0 - u * u) * (1.0 - u * u) : 0.0;
     float add0 = limitDelta(d0 * uGain0 * noiseGate * lumMask * phi, clamp(dot(base + l0.rgb, LUMA709), 0.0, 1.0));
 
     vec3 rgbLin = clamp(base + l0.rgb + vec3(add0), 0.0, 1.0);
 
-    // Convert to gamma domain for Chou-Li JND micro-contrast + multiplicative shadow recovery.
-    vec3 rgbGam = pow(max(rgbLin, vec3(1e-5)), vec3(1.0 / 2.2));
+    vec3 rgbGam = pow(max(rgbLin, vec3(1.0e-5)), vec3(1.0 / 2.2));
     float L = dot(rgbGam, LUMA709);
-    float lumaBlur = pow(max(dot(base, LUMA709), 1e-5), 1.0 / 2.2);
+    float lumaBlur = pow(max(dot(base, LUMA709), 1.0e-5), 1.0 / 2.2);
 
     float cL = lumaGamAt(coord + ivec2(-1,  0), max0);
     float cR = lumaGamAt(coord + ivec2( 1,  0), max0);
@@ -1587,20 +1645,37 @@ void main() {
 
     float L2 = adaptiveLumaGrade(L, lumaBlur, sigma, uMicroContrast, uShadowLift);
     rgbGam = clamp(rgbGam + vec3(L2 - L), 0.0, 1.0);
-    rgbLin = pow(max(rgbGam, vec3(1e-5)), vec3(2.2));
+    rgbLin = pow(max(rgbGam, vec3(1.0e-5)), vec3(2.2));
 
     if (uVibrancy > 0.0) {
         vec3 lab = linearToOKLab(rgbLin);
         float C = length(lab.yz);
         float neutral = smoothstep(0.015, 0.05, C);
-        float lowSat = 1.0 - smoothstep(0.04, 0.22, C);
+        float lowSat = 1.0 - smoothstep(0.05, 0.26, C);
         float lumaM = smoothstep(0.12, 0.30, lab.x) * (1.0 - smoothstep(0.88, 0.97, lab.x));
         float skinKeep = 1.0 - 0.90 * skinWeight(lab);
         float gain = uVibrancy * neutral * lowSat * lumaM * skinKeep;
         float dC = min(C * gain, K_MAX_DC);
         float scale = (C + dC) / max(C, 1.0e-5);
-        lab.yz *= scale;
-        rgbLin = gamutClipOKLab(lab);
+
+        float cosY = dot(lab.yz / max(C, 1.0e-5), vec2(-0.338, 0.941));
+        float yellowKeep = 1.0 - 0.75 * smoothstep(0.55, 0.92, cosY);
+        float darkKeep = smoothstep(0.18, 0.36, lab.x);
+        float chromaWeight = smoothstep(0.02, 0.12, C) * skinKeep * yellowKeep * darkKeep;
+        float hkGain = K_HK_GAIN;
+
+        vec2 abBoost = lab.yz * scale;
+        vec3 labTrial = vec3(max(lab.x - hkGain * dC * chromaWeight, 0.02), abBoost);
+        vec3 rgbTrial = okLabToLinear(labTrial);
+        if (all(greaterThanEqual(rgbTrial, vec3(0.0))) && all(lessThanEqual(rgbTrial, vec3(1.0)))) {
+            rgbLin = rgbTrial;
+        } else {
+            float clipS = gamutClipScaleOKLab(labTrial);
+            float dCeff = max((C + dC) * clipS - C, 0.0);
+            lab.x = max(lab.x - hkGain * dCeff * chromaWeight, 0.02);
+            lab.yz = abBoost;
+            rgbLin = gamutClipOKLab(lab);
+        }
     }
 
     fragColor = vec4(clamp(rgbLin, 0.0, 1.0), 1.0);
@@ -2288,6 +2363,8 @@ private class TranscodeSession(
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
     private var emittedFrames = 0L
+    private var lastVideoPtsUs = Long.MIN_VALUE
+    private var loggedReorder = false
     private val mvpMatrix = FloatArray(16)
     private val texMatrix = FloatArray(16)
 
@@ -2322,6 +2399,7 @@ private class TranscodeSession(
 
     private var probeProgram = 0
     private var preSdrProgram = 0
+    private var wienerProgram = 0
     private var pyrReduceProgram = 0
     private var pyrLapProgram = 0
     private var pyrReconProgram = 0
@@ -2354,6 +2432,13 @@ private class TranscodeSession(
     private var pDownRatioLoc = 0
     private var pUvMinLoc = 0
     private var pUvMaxLoc = 0
+
+    private var wPosLoc = 0
+    private var wTexLoc = 0
+    private var wSrcLoc = 0
+    private var wOrigLoc = 0
+    private var wAxisLoc = 0
+    private var wLimitLoc = 0
 
     private var redPosLoc = 0
     private var redTexLoc = 0
@@ -2481,8 +2566,9 @@ private class TranscodeSession(
         val displayWidth = if (swap) codedHeight else codedWidth
         val displayHeight = if (swap) codedWidth else codedHeight
 
-        val maxLong = 1920f
-        val maxShort = 1080f
+        val is4kTarget = options.outputTarget == OutputTarget.STORY_4K
+        val maxLong = if (is4kTarget) 3840f else 1920f
+        val maxShort = if (is4kTarget) 2160f else 1080f
 
         if (displayWidth > displayHeight) {
             val scale = minOf(1f, maxLong / displayWidth.toFloat(), maxShort / displayHeight.toFloat())
@@ -2527,8 +2613,23 @@ private class TranscodeSession(
             outFps = 60
         } else {
             val probeResult = runTemporalProbe()
+
+            if (hdrType > 0) {
+                try {
+                    val of = decoder?.outputFormat
+                    if (of != null && of.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        hdrType = when (of.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
+                            MediaFormat.COLOR_TRANSFER_ST2084 -> 1
+                            MediaFormat.COLOR_TRANSFER_HLG -> 2
+                            else -> 0
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
             val codecFactor = FpsAuto.codecFactorFor(inputVideoFormat.getString(MediaFormat.KEY_MIME))
-            val targetBps = if (isStoryTarget) 19_000_000.0 else 5_800_000.0
+            val targetBps = if (isStoryTarget) 40_000_000.0 else 5_800_000.0
             outFps = FpsAuto.decide(stats, codedWidth, codedHeight, codecFactor, probeResult, targetBps)
             if (outFps == 30 && probeResult.luma < 0.18) {
                 useDropBlend = true
@@ -2542,7 +2643,7 @@ private class TranscodeSession(
         }
 
         bitRate = if (isStoryTarget) {
-            if (outFps == 60) 20_000_000 else 16_000_000
+            if (outFps == 60) 40_000_000 else 28_000_000
         } else {
             if (outFps == 60) 22_000_000 else 14_000_000
         }
@@ -2718,6 +2819,7 @@ private class TranscodeSession(
     }
 
     private fun startMuxer(videoOutputFormat: MediaFormat) {
+        Log.i(TAG, "encoder output format: $videoOutputFormat")
         if (muxerStarted) throw IllegalStateException("Encoder output format changed twice")
         val mux = muxer!!
         videoTrackIndex = mux.addTrack(videoOutputFormat)
@@ -2776,61 +2878,81 @@ private class TranscodeSession(
     private fun buildEncoderFormat(
         mime: String,
         advanced: Boolean,
-        codec: MediaCodec? = null,
-        info: MediaCodecInfo? = null
+        @Suppress("UNUSED_PARAMETER") codec: MediaCodec? = null,
+        info: MediaCodecInfo? = null,
+        allowBFrames: Boolean = false
     ): MediaFormat {
+        val isHevc = mime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+        val isStory = options.outputTarget == OutputTarget.STORY_4K
+        val is4k = maxOf(outWidth, outHeight) > 2200
+
+        val caps: MediaCodecInfo.CodecCapabilities? = try {
+            info?.getCapabilitiesForType(mime)
+        } catch (_: Exception) {
+            null
+        }
+        fun hasProfile(profile: Int): Boolean =
+            caps?.profileLevels?.any { it.profile == profile } ?: true
+        fun hasLevel(profile: Int, level: Int): Boolean =
+            caps?.profileLevels?.any { it.profile == profile && it.level >= level } ?: true
+
+        val requestedBps = caps?.videoCapabilities?.bitrateRange
+            ?.let { bitRate.coerceIn(it.lower, it.upper) } ?: bitRate
+
         val f = MediaFormat.createVideoFormat(mime, outWidth, outHeight)
         f.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
         )
-        f.setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+        f.setInteger(MediaFormat.KEY_BIT_RATE, requestedBps)
         f.setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+
         f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
         f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            val bFrames = if (advanced && allowBFrames && isHevc && isStory) 1 else 0
+            f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, bFrames)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             f.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
         }
+
         if (advanced) {
             f.setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
             )
-            val is4k = maxOf(outWidth, outHeight) > 2200
-            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
-                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
-                val level = when {
-                    is4k || bitRate > 20_000_000 -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
-                    else -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
+            if (isHevc) {
+                val profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                val pixelRate = outWidth.toLong() * outHeight.toLong() * outFps.toLong()
+                val level = if (is4k || bitRate > 20_000_000 || pixelRate > 133_000_000L) {
+                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                } else {
+                    MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
                 }
-                f.setInteger(MediaFormat.KEY_LEVEL, level)
+                if (hasProfile(profile)) {
+                    f.setInteger(MediaFormat.KEY_PROFILE, profile)
+                    if (hasLevel(profile, level)) f.setInteger(MediaFormat.KEY_LEVEL, level)
+                }
             } else {
-                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                val profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
                 val level = when {
                     is4k -> MediaCodecInfo.CodecProfileLevel.AVCLevel52
                     outFps >= 60 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
                     else -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
                 }
-                f.setInteger(MediaFormat.KEY_LEVEL, level)
+                if (hasProfile(profile)) {
+                    f.setInteger(MediaFormat.KEY_PROFILE, profile)
+                    if (hasLevel(profile, level)) f.setInteger(MediaFormat.KEY_LEVEL, level)
+                }
             }
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
             f.setInteger(MediaFormat.KEY_OPERATING_RATE, outFps)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-            }
-            if (codec != null && info != null && Log.isLoggable(TAG, Log.DEBUG) &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isQualcommCodec(info.name)
-            ) {
-                try {
-                    val vendorParams = codec.supportedVendorParameters
-                    Log.d(TAG, "Supported vendor keys on ${info.name}: $vendorParams")
-                } catch (_: Exception) {
-                }
             }
         }
         return f
@@ -2846,7 +2968,33 @@ private class TranscodeSession(
     }
 
     private fun createEncoder() {
-        val mimesToTry = if (options.outputTarget == OutputTarget.STORY_4K) {
+        val isStory = options.outputTarget == OutputTarget.STORY_4K
+        val is4kClass = maxOf(outWidth, outHeight) > 2200
+        val baseBitRate = bitRate
+
+        fun bitRateFor(mime: String): Int =
+            if (isStory && is4kClass && mime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)) {
+                (baseBitRate * 1.3).toInt()
+            } else {
+                baseBitRate
+            }
+
+        fun fitsSizeAndRate(info: MediaCodecInfo, mime: String): Boolean = try {
+            info.getCapabilitiesForType(mime).videoCapabilities
+                ?.areSizeAndRateSupported(outWidth, outHeight, outFps.toDouble()) ?: true
+        } catch (_: Exception) {
+            true
+        }
+
+        fun logVendorParameters(codec: MediaCodec, name: String) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            try {
+                Log.i(TAG, "$name supportedVendorParameters=${codec.supportedVendorParameters}")
+            } catch (_: Exception) {
+            }
+        }
+
+        val mimesToTry = if (isStory) {
             listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
         } else {
             listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
@@ -2857,38 +3005,77 @@ private class TranscodeSession(
             .sortedBy { if (isQualcommCodec(it.name)) 0 else 1 }
 
         for (mime in mimesToTry) {
-            val candidates = allInfos.filter { info ->
-                info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            val isHevc = mime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            val candidates = allInfos
+                .filter { info -> info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
+                .sortedBy { if (fitsSizeAndRate(it, mime)) 0 else 1 }
+
+            val tryBFrames = isHevc && isStory && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            val plans = if (tryBFrames) {
+                listOf(true to true, true to false, false to false)
+            } else {
+                listOf(true to false, false to false)
             }
+
             for (info in candidates) {
-                var codec: MediaCodec? = null
-                try {
-                    codec = MediaCodec.createByCodecName(info.name)
+                var vendorLogged = false
+                for ((advanced, bFrames) in plans) {
+                    var codec: MediaCodec? = null
+                    var surface: Surface? = null
                     try {
-                        codec.configure(buildEncoderFormat(mime, true, codec, info), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    } catch (_: Exception) {
-                        codec.reset()
-                        codec.configure(buildEncoderFormat(mime, false, codec, info), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        bitRate = bitRateFor(mime)
+                        codec = MediaCodec.createByCodecName(info.name)
+                        if (!vendorLogged) {
+                            vendorLogged = true
+                            logVendorParameters(codec, info.name)
+                        }
+                        codec.configure(
+                            buildEncoderFormat(mime, advanced, codec, info, bFrames),
+                            null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
+                        )
+                        surface = codec.createInputSurface()
+                        codec.start()
+                        encoder = codec
+                        encoderInputSurface = surface
+                        Log.i(
+                            TAG,
+                            "Encoder ${info.name} up: $mime ${outWidth}x$outHeight@$outFps " +
+                                "${bitRate}bps advanced=$advanced bframesRequested=$bFrames"
+                        )
+                        return
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Encoder ${info.name} advanced=$advanced bframes=$bFrames failed: $e")
+                        try { surface?.release() } catch (_: Exception) {}
+                        try { codec?.release() } catch (_: Exception) {}
                     }
-                    val surface = codec.createInputSurface()
-                    codec.start()
-                    encoder = codec
-                    encoderInputSurface = surface
-                    return
-                } catch (_: Exception) {
-                    try { codec?.release() } catch (_: Exception) {}
                 }
             }
         }
 
         val fallbackMime = MediaFormat.MIMETYPE_VIDEO_AVC
+        bitRate = bitRateFor(fallbackMime)
         var fallback = MediaCodec.createEncoderByType(fallbackMime)
+        if (is4kClass && isSoftwareCodec(fallback.codecInfo)) {
+            fallback.release()
+            throw IllegalStateException("No hardware encoder available for ${outWidth}x$outHeight")
+        }
         try {
-            fallback.configure(buildEncoderFormat(fallbackMime, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            fallback.configure(
+                buildEncoderFormat(fallbackMime, true, fallback, fallback.codecInfo),
+                null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
+            )
         } catch (_: Exception) {
             fallback.release()
             fallback = MediaCodec.createEncoderByType(fallbackMime)
-            fallback.configure(buildEncoderFormat(fallbackMime, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                fallback.configure(
+                    buildEncoderFormat(fallbackMime, false, fallback, fallback.codecInfo),
+                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
+                )
+            } catch (e: Exception) {
+                fallback.release()
+                throw e
+            }
         }
         encoder = fallback
         encoderInputSurface = fallback.createInputSurface()
@@ -2913,6 +3100,11 @@ private class TranscodeSession(
                     encoderInfo.size = 0
                 }
                 if (data != null && encoderInfo.size > 0 && muxerStarted) {
+                    if (encoderInfo.presentationTimeUs < lastVideoPtsUs && !loggedReorder) {
+                        loggedReorder = true
+                        Log.i(TAG, "B-frame reordering observed")
+                    }
+                    lastVideoPtsUs = maxOf(lastVideoPtsUs, encoderInfo.presentationTimeUs)
                     data.position(encoderInfo.offset)
                     data.limit(encoderInfo.offset + encoderInfo.size)
                     muxer!!.writeSampleData(videoTrackIndex, data, encoderInfo)
@@ -3028,6 +3220,14 @@ private class TranscodeSession(
         pUvMinLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMin")
         pUvMaxLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMax")
 
+        wienerProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, WIENER_7TAP_SHADER)
+        wPosLoc = GLES20.glGetAttribLocation(wienerProgram, "aPosition")
+        wTexLoc = GLES20.glGetAttribLocation(wienerProgram, "aTextureCoord")
+        wSrcLoc = GLES20.glGetUniformLocation(wienerProgram, "uSrcTex")
+        wOrigLoc = GLES20.glGetUniformLocation(wienerProgram, "uOrigTex")
+        wAxisLoc = GLES20.glGetUniformLocation(wienerProgram, "uAxis")
+        wLimitLoc = GLES20.glGetUniformLocation(wienerProgram, "uUseLimit")
+
         pyrReduceProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, PYR_REDUCE_SHADER)
         redPosLoc = GLES20.glGetAttribLocation(pyrReduceProgram, "aPosition")
         redTexLoc = GLES20.glGetAttribLocation(pyrReduceProgram, "aTextureCoord")
@@ -3083,8 +3283,15 @@ private class TranscodeSession(
         bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
         bFrameLoc = GLES20.glGetUniformLocation(blitProgram, "uFrame")
 
+        val useWiener = options.outputTarget == OutputTarget.STREAK_1080P &&
+            options.colorPreset == ColorPreset.SNAPHD_VIVID
+
         val dims = HashMap<String, IntArray>().apply {
             put("G0", intArrayOf(outWidth, outHeight))
+            if (useWiener) {
+                put("WTmp", intArrayOf(outWidth, outHeight))
+                put("G0W", intArrayOf(outWidth, outHeight))
+            }
             put("G1Tmp", intArrayOf(w1, outHeight))
             put("G1", intArrayOf(w1, h1))
             put("G2Tmp", intArrayOf(w2, h1))
@@ -3102,22 +3309,43 @@ private class TranscodeSession(
             if (useDropBlend) put("hold", intArrayOf(outWidth, outHeight))
         }
 
-        val passes = listOf(
-            AliasPass("cvt", emptyList(), "G0"),
-            AliasPass("g1h", listOf("G0"), "G1Tmp"),
-            AliasPass("g1v", listOf("G1Tmp"), "G1"),
-            AliasPass("g2h", listOf("G1"), "G2Tmp"),
-            AliasPass("g2v", listOf("G2Tmp"), "G2"),
-            AliasPass("g3h", listOf("G2"), "G3Tmp"),
-            AliasPass("g3v", listOf("G3Tmp"), "G3"),
-            AliasPass("L2", listOf("G2", "G3"), "L2"),
-            AliasPass("L1", listOf("G1", "G2"), "L1"),
-            AliasPass("L0", listOf("G0", "G1"), "L0"),
-            AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
-            AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
-            AliasPass("R0", listOf("L0", "R1"), "work"),
-            AliasPass("post0", listOf("work", "ping0"), "ping1")
-        )
+        val passes = if (useWiener) {
+            listOf(
+                AliasPass("cvt", emptyList(), "G0"),
+                AliasPass("wienerH", listOf("G0"), "WTmp"),
+                AliasPass("wienerV", listOf("WTmp", "G0"), "G0W"),
+                AliasPass("g1h", listOf("G0W"), "G1Tmp"),
+                AliasPass("g1v", listOf("G1Tmp"), "G1"),
+                AliasPass("g2h", listOf("G1"), "G2Tmp"),
+                AliasPass("g2v", listOf("G2Tmp"), "G2"),
+                AliasPass("g3h", listOf("G2"), "G3Tmp"),
+                AliasPass("g3v", listOf("G3Tmp"), "G3"),
+                AliasPass("L2", listOf("G2", "G3"), "L2"),
+                AliasPass("L1", listOf("G1", "G2"), "L1"),
+                AliasPass("L0", listOf("G0W", "G1"), "L0"),
+                AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
+                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
+                AliasPass("R0", listOf("L0", "R1"), "work"),
+                AliasPass("post0", listOf("work", "ping0"), "ping1")
+            )
+        } else {
+            listOf(
+                AliasPass("cvt", emptyList(), "G0"),
+                AliasPass("g1h", listOf("G0"), "G1Tmp"),
+                AliasPass("g1v", listOf("G1Tmp"), "G1"),
+                AliasPass("g2h", listOf("G1"), "G2Tmp"),
+                AliasPass("g2v", listOf("G2Tmp"), "G2"),
+                AliasPass("g3h", listOf("G2"), "G3Tmp"),
+                AliasPass("g3v", listOf("G3Tmp"), "G3"),
+                AliasPass("L2", listOf("G2", "G3"), "L2"),
+                AliasPass("L1", listOf("G1", "G2"), "L1"),
+                AliasPass("L0", listOf("G0", "G1"), "L0"),
+                AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
+                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
+                AliasPass("R0", listOf("L0", "R1"), "work"),
+                AliasPass("post0", listOf("work", "ping0"), "ping1")
+            )
+        }
         val pinned = HashSet<String>().apply {
             add("ping0")
             add("ping1")
@@ -3153,6 +3381,31 @@ private class TranscodeSession(
         GLES20.glDisableVertexAttribArray(texLoc)
     }
 
+    private fun runWienerPass(
+        srcName: String,
+        origName: String,
+        dstName: String,
+        ax: Int,
+        ay: Int,
+        useLimit: Boolean
+    ) {
+        val pool = fboPool!!
+        pool.beginWrite(dstName)
+        GLES20.glUseProgram(wienerProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(srcName))
+        GLES20.glUniform1i(wSrcLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useLimit) pool.texOf(origName) else 0)
+        GLES20.glUniform1i(wOrigLoc, 1)
+        GLES30.glUniform2i(wAxisLoc, ax, ay)
+        GLES30.glUniform1i(wLimitLoc, if (useLimit) 1 else 0)
+        drawQuad(wPosLoc, wTexLoc)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
     private fun runReducePass(srcName: String, dstName: String, ax: Int, ay: Int) {
         val pool = fboPool!!
         pool.beginWrite(dstName)
@@ -3178,7 +3431,6 @@ private class TranscodeSession(
     }
 
     private fun captureHoldFrame() {
-        val pool = fboPool!!
         runPreSdrTo("hold", blendWithHold = false)
         holdValid = true
     }
@@ -3243,8 +3495,17 @@ private class TranscodeSession(
             return
         }
 
-        // Pass 1: 4-Level Linear-Light Gaussian Pyramid (G0 -> G1 -> G2 -> G3)
-        runReducePass("G0", "G1Tmp", 1, 0)
+        // Separable 7-Tap Wiener Pre-Filter (STREAK_1080P only: G0 -> WTmp -> G0W)
+        val pyrSrc = if (isStreak) {
+            runWienerPass(srcName = "G0", origName = "G0", dstName = "WTmp", ax = 1, ay = 0, useLimit = false)
+            runWienerPass(srcName = "WTmp", origName = "G0", dstName = "G0W", ax = 0, ay = 1, useLimit = true)
+            "G0W"
+        } else {
+            "G0"
+        }
+
+        // Pass 1: 4-Level Linear-Light Gaussian Pyramid (pyrSrc -> G1 -> G2 -> G3)
+        runReducePass(pyrSrc, "G1Tmp", 1, 0)
         runReducePass("G1Tmp", "G1", 0, 1)
         runReducePass("G1", "G2Tmp", 1, 0)
         runReducePass("G2Tmp", "G2", 0, 1)
@@ -3252,7 +3513,7 @@ private class TranscodeSession(
         runReducePass("G3Tmp", "G3", 0, 1)
 
         // Pass 2: Exact Polyphase Laplacian Bands (L0, L1, L2)
-        runLaplacianPass("G0", "G1", "L0")
+        runLaplacianPass(pyrSrc, "G1", "L0")
         runLaplacianPass("G1", "G2", "L1")
         runLaplacianPass("G2", "G3", "L2")
 
@@ -3271,7 +3532,7 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G1"))
         GLES20.glUniform1i(recG1Loc, 3)
-        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.24f else 0.20f)
+        GLES20.glUniform1f(recGainLoc, 0.20f)
         GLES20.glUniform1f(recSigmaLoc, 0.12f)
         GLES20.glUniform1f(recSaoLamLoc, 0.0f)
         GLES20.glUniform1f(recSaoTauLoc, 0.035f)
@@ -3286,9 +3547,9 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R2"))
-        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.52f else 0.34f)
+        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.14f else 0.34f)
         GLES20.glUniform1f(recSigmaLoc, 0.10f)
-        GLES20.glUniform1f(recSaoLamLoc, if (isStreak) 0.18f else 0.07f)
+        GLES20.glUniform1f(recSaoLamLoc, if (isStreak) 0.02f else 0.07f)
         GLES30.glUniform1i(recLevelLoc, 1)
         drawQuad(recPosLoc, recTexLoc)
 
@@ -3301,12 +3562,14 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R1"))
         GLES20.glUniform1i(cgR1Loc, 1)
-        GLES20.glUniform2f(cgTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
-        GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.24f else 0.18f)
+        if (cgTexelLoc >= 0) {
+            GLES20.glUniform2f(cgTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
+        }
+        GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.03f else 0.18f)
         GLES20.glUniform1f(cgSigma0Loc, 0.10f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.36f else 0.24f)
-        GLES20.glUniform1f(cgVibLoc, 0.34f)
+        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.06f else 0.24f)
+        GLES20.glUniform1f(cgVibLoc, if (isStreak) 0.54f else 0.38f)
         GLES20.glUniform1f(cgShadowLoc, 0.14f)
         drawQuad(cgPosLoc, cgTexLoc)
 
@@ -3663,8 +3926,8 @@ private class TranscodeSession(
 
         try {
             val progs = intArrayOf(
-                probeProgram, preSdrProgram, pyrReduceProgram, pyrLapProgram, pyrReconProgram,
-                clarityGradeProgram, temporalSsimProgram, blitProgram
+                probeProgram, preSdrProgram, wienerProgram, pyrReduceProgram, pyrLapProgram,
+                pyrReconProgram, clarityGradeProgram, temporalSsimProgram, blitProgram
             )
             for (p in progs) if (p != 0) GLES20.glDeleteProgram(p)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
@@ -3673,8 +3936,9 @@ private class TranscodeSession(
             fboPool?.release()
         } catch (_: Exception) {}
         fboPool = null
-        probeProgram = 0; preSdrProgram = 0; pyrReduceProgram = 0; pyrLapProgram = 0; pyrReconProgram = 0
-        clarityGradeProgram = 0; temporalSsimProgram = 0; blitProgram = 0
+        probeProgram = 0; preSdrProgram = 0; wienerProgram = 0; pyrReduceProgram = 0
+        pyrLapProgram = 0; pyrReconProgram = 0; clarityGradeProgram = 0
+        temporalSsimProgram = 0; blitProgram = 0
         oesTextureId = 0; probeFbo = 0; probeTex = 0
 
         try {
