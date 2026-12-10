@@ -1,5 +1,4 @@
 package com.example.snaphq.video
-
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ContentValues
