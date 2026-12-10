@@ -1275,7 +1275,7 @@ const float K_EPS = 2.0e-4;
 const float K_ROOM_SOFT = 0.02;
 const float P3_FLAT_LO = 0.35;
 const float P3_FLAT_HI = 1.40;
-const float P3_CORE = 0.25;
+const float P3_CORE = 0.02;
 const float P3_SAO_FLAT = 0.35;
 
 float lumaPerc(vec3 linRgb) {
@@ -1421,7 +1421,7 @@ const float K_EPS = 2.0e-4;
 const float K_ROOM_SOFT = 0.02;
 const float P4_FLAT_LO = 0.60;
 const float P4_FLAT_HI = 2.20;
-const float P4_CORE = 0.30;
+const float P4_CORE = 0.02;
 const float K_SHADOW_MC = 0.08;
 const float K_MAX_DC = 0.012;
 
@@ -3177,6 +3177,7 @@ private class TranscodeSession(
     }
 
     private fun captureHoldFrame() {
+        val pool = fboPool!!
         runPreSdrTo("hold", blendWithHold = false)
         holdValid = true
     }
@@ -3269,8 +3270,8 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G1"))
         GLES20.glUniform1i(recG1Loc, 3)
-        GLES20.glUniform1f(recGainLoc, 0.18f)
-        GLES20.glUniform1f(recSigmaLoc, 0.10f)
+        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.24f else 0.20f)
+        GLES20.glUniform1f(recSigmaLoc, 0.12f)
         GLES20.glUniform1f(recSaoLamLoc, 0.0f)
         GLES20.glUniform1f(recSaoTauLoc, 0.035f)
         GLES20.glUniform1f(recNoiseLoc, 0.008f)
@@ -3284,9 +3285,9 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R2"))
-        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.34f else 0.26f)
-        GLES20.glUniform1f(recSigmaLoc, 0.08f)
-        GLES20.glUniform1f(recSaoLamLoc, if (isStreak) 0.14f else 0.05f)
+        GLES20.glUniform1f(recGainLoc, if (isStreak) 0.52f else 0.34f)
+        GLES20.glUniform1f(recSigmaLoc, 0.10f)
+        GLES20.glUniform1f(recSaoLamLoc, if (isStreak) 0.18f else 0.07f)
         GLES30.glUniform1i(recLevelLoc, 1)
         drawQuad(recPosLoc, recTexLoc)
 
@@ -3300,10 +3301,10 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R1"))
         GLES20.glUniform1i(cgR1Loc, 1)
         GLES20.glUniform2f(cgTexelLoc, 1f / outWidth.toFloat(), 1f / outHeight.toFloat())
-        GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.08f else 0.12f)
-        GLES20.glUniform1f(cgSigma0Loc, 0.04f)
+        GLES20.glUniform1f(cgGain0Loc, if (isStreak) 0.24f else 0.18f)
+        GLES20.glUniform1f(cgSigma0Loc, 0.10f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.16f else 0.12f)
+        GLES20.glUniform1f(cgMicroLoc, if (isStreak) 0.28f else 0.18f)
         GLES20.glUniform1f(cgVibLoc, 0.14f)
         GLES20.glUniform1f(cgShadowLoc, 0.10f)
         drawQuad(cgPosLoc, cgTexLoc)
@@ -3711,3 +3712,4 @@ private class TranscodeSession(
         audioSource = null
     }
 }
+```
