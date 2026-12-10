@@ -3188,16 +3188,17 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glUniform1i(pSamplerLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (blendWithHold) pool.texOf("hold") else 0)
+        GLES20.glUniform1i(pHoldLoc, 1)
         if (blendWithHold) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("hold"))
-            GLES20.glUniform1i(pHoldLoc, 1)
             GLES20.glUniform1i(pUseBlendLoc, 1)
             GLES20.glUniform2f(pBlendTauLoc, blendTauX, blendTauY)
         } else {
             GLES20.glUniform1i(pUseBlendLoc, 0)
             GLES20.glUniform2f(pBlendTauLoc, 0.01f, 0.03f)
         }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glUniform1i(pHdrTypeLoc, hdrType)
 
         val texelX = 1f / codedWidth.coerceAtLeast(1).toFloat()
@@ -3211,11 +3212,10 @@ private class TranscodeSession(
         GLES20.glUniformMatrix4fv(pMvpLoc, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(pTexLoc, 1, false, texMatrix, 0)
         drawQuad(pPositionLoc, pTexCoordLoc)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-        if (blendWithHold) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        }
     }
 
     private fun drawColorPass(blendWithHold: Boolean = false) {
