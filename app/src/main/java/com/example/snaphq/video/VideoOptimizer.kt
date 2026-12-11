@@ -696,7 +696,7 @@ private class FrameGrid2to1(
 
 private data class AliasPass(val id: String, val reads: List<String>, val write: String)
 
-private class FboAliasPlan private constructor(
+private class V8FboAliasPlan private constructor(
     val slotOf: Map<String, Int>,
     val slotDims: List<IntArray>
 ) {
@@ -705,7 +705,7 @@ private class FboAliasPlan private constructor(
             passes: List<AliasPass>,
             dims: Map<String, IntArray>,
             pinned: Set<String> = emptySet()
-        ): FboAliasPlan {
+        ): V8FboAliasPlan {
             val first = HashMap<String, Int>()
             val last = HashMap<String, Int>()
             passes.forEachIndexed { i, p ->
@@ -749,12 +749,12 @@ private class FboAliasPlan private constructor(
                 slotLast[best] = last[name]!!
                 slotOf[name] = best
             }
-            return FboAliasPlan(slotOf, slotDims)
+            return V8FboAliasPlan(slotOf, slotDims)
         }
     }
 }
 
-private class FboPool(private val plan: FboAliasPlan) {
+private class FboPool(private val plan: V8FboAliasPlan) {
     private val n = plan.slotDims.size
     private val tex = IntArray(n)
     private val fbo = IntArray(n)
@@ -817,7 +817,6 @@ private class FboPool(private val plan: FboAliasPlan) {
     }
 }
 
-// NOTE: keep all GLSL ES 3.00 shaders ASCII-only (including comments) to avoid driver compile issues.
 private val COLOR_VERTEX_SHADER = """
 #version 300 es
 uniform mat4 uMvpMatrix;
@@ -842,7 +841,6 @@ void main() {
 }
 """.trimIndent()
 
-// Tiny 16x16 nearest probe for TemporalProbe (runs on 9 frames at 1/3 duration in FPS_AUTO).
 private val TEMPORAL_PROBE_SHADER = """
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
@@ -859,7 +857,6 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 0: External OES -> 2x2 downsample + C2 HDR->SDR + optional 2:1 motion-gated shutter blend -> Linear-Light BT.709 (G0).
 private val PRE_SDR_FRAGMENT_SHADER = """
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
@@ -871,9 +868,9 @@ out vec4 fragColor;
 
 uniform samplerExternalOES sTexture;
 uniform sampler2D uHoldTex;
-uniform int uHdrType;     // 0 = SDR, 1 = HDR10 PQ, 2 = HLG
-uniform int uUseBlend;    // 0 = off, 1 = blend with uHoldTex
-uniform vec2 uBlendTau;   // (1.5*sad, 4.0*sad)
+uniform int uHdrType;
+uniform int uUseBlend;
+uniform vec2 uBlendTau;
 uniform vec2 uTexelSize;
 uniform float uDownRatio;
 uniform vec2 uUvMin;
@@ -1017,7 +1014,6 @@ void main() {
 }
 """.trimIndent()
 
-// Separable 7-Tap Linear-Light Wiener Pre-Filter (STREAK_1080P SNAPHD_VIVID: G0 -> WTmp -> G0W).
 private val WIENER_7TAP_SHADER = """
 #version 300 es
 precision highp float;
@@ -1025,8 +1021,8 @@ precision highp int;
 
 uniform sampler2D uSrcTex;
 uniform sampler2D uOrigTex;
-uniform ivec2 uAxis;     // (1, 0) for H-pass, (0, 1) for V-pass
-uniform int uUseLimit;   // 0 = raw RGBA16F H-pass, 1 = headroom-limited V-pass
+uniform ivec2 uAxis;
+uniform int uUseLimit;
 out vec4 fragColor;
 
 const float W_C0 =  0.8555550;
@@ -1069,14 +1065,13 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 1: Separable 5-tap Burt-Adelson Reduce (G_k -> G_{k+1} via H then V) in RGBA16F.
 private val PYR_REDUCE_SHADER = """
 #version 300 es
 precision highp float;
 precision highp int;
 
 uniform sampler2D uSrcTex;
-uniform ivec2 uAxis; // (1, 0) for H-pass, (0, 1) for V-pass
+uniform ivec2 uAxis;
 out vec4 fragColor;
 
 void main() {
@@ -1094,7 +1089,6 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 2: Exact Polyphase Laplacian Band Extraction (L_k = G_k - Expand(G_{k+1})) in RGBA16F.
 private val PYR_LAPLACIAN_SHADER = """
 #version 300 es
 precision highp float;
@@ -1135,7 +1129,6 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 3: Chou-Li JND Dead-Zone Bandpass Local Laplacian + Flatness-Gated Inverse-SAO + Headroom Limiter.
 private val PYR_RECON_BAND_SHADER = """
 #version 300 es
 precision highp float;
@@ -1152,7 +1145,7 @@ uniform float uSaoLambda;
 uniform float uSaoTau;
 uniform float uNoiseFloor;
 uniform float uHighClip;
-uniform int uLevel; // 2 or 1
+uniform int uLevel;
 
 out vec4 fragColor;
 
@@ -1255,7 +1248,6 @@ void main() {
     float u = abs(d) / max(uSigmaR, 1e-5);
     float phi = (u < 1.0) ? (1.0 - u * u) * (1.0 - u * u) : 0.0;
 
-    // Convert linear-light Laplacian magnitude to perceptual domain for Chou-Li JND dead-zone gating.
     float dPerc = abs(d) / max(2.0 * yC, 0.05);
     float w = deadZoneWeight(dPerc, T, flatK);
     float g = mix(-P3_CORE, uGain * rdoMask * phi, w);
@@ -1284,7 +1276,6 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 4: R0 Reconstruct + Chou-Li JND Micro-Contrast + Multiplicative Shadow Recovery + Gamut-Aware HK OKLab Vibrancy.
 private val CLARITY_GRADE_SHADER = """
 #version 300 es
 precision highp float;
@@ -1517,7 +1508,6 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 5: 3x3 Patch SSIM + YCoCg Variance Clipping Temporal Stabilizer (RGBA16F).
 private val TEMPORAL_SSIM_SHADER = """
 #version 300 es
 precision highp float;
@@ -1620,7 +1610,6 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 6: Linear BT.709 -> BT.709 OETF + 1-sample TPDF IGN +-0.25 LSB Monochrome Dither -> FBO 0.
 private val BLIT_OETF_DITHER_SHADER = """
 #version 300 es
 precision highp float;
@@ -3175,7 +3164,7 @@ private class TranscodeSession(
             add("ping1")
             if (useDropBlend) add("hold")
         }
-        val plan = FboAliasPlan.build(passes, dims, pinned)
+        val plan = V8FboAliasPlan.build(passes, dims, pinned)
         fboPool = FboPool(plan).also { it.create() }
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
@@ -3302,10 +3291,8 @@ private class TranscodeSession(
         val prevPingName = if (pingIdx == 0) "ping1" else "ping0"
         val isStreak = options.outputTarget == OutputTarget.STREAK_1080P
 
-        // Pass 0: External OES -> Linear-Light BT.709 RGBA16F (G0)
         runPreSdrTo("G0", blendWithHold)
 
-        // NATURAL mode: clean linear-to-BT.709 OETF + TPDF dither directly to FBO 0
         if (options.colorPreset == ColorPreset.NATURAL) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             GLES20.glViewport(0, 0, outWidth, outHeight)
@@ -3319,7 +3306,6 @@ private class TranscodeSession(
             return
         }
 
-        // Separable 7-Tap Wiener Pre-Filter (STREAK_1080P only: G0 -> WTmp -> G0W)
         val pyrSrc = if (isStreak) {
             runWienerPass(srcName = "G0", origName = "G0", dstName = "WTmp", ax = 1, ay = 0, useLimit = false)
             runWienerPass(srcName = "WTmp", origName = "G0", dstName = "G0W", ax = 0, ay = 1, useLimit = true)
@@ -3328,7 +3314,6 @@ private class TranscodeSession(
             "G0"
         }
 
-        // Pass 1: 4-Level Linear-Light Gaussian Pyramid (pyrSrc -> G1 -> G2 -> G3)
         runReducePass(pyrSrc, "G1Tmp", 1, 0)
         runReducePass("G1Tmp", "G1", 0, 1)
         runReducePass("G1", "G2Tmp", 1, 0)
@@ -3336,12 +3321,10 @@ private class TranscodeSession(
         runReducePass("G2", "G3Tmp", 1, 0)
         runReducePass("G3Tmp", "G3", 0, 1)
 
-        // Pass 2: Exact Polyphase Laplacian Bands (L0, L1, L2)
         runLaplacianPass(pyrSrc, "G1", "L0")
         runLaplacianPass("G1", "G2", "L1")
         runLaplacianPass("G2", "G3", "L2")
 
-        // Pass 3A: Reconstruct R2 = remap(L2) + Expand(G3)
         pool.beginWrite("R2")
         GLES20.glUseProgram(pyrReconProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -3365,7 +3348,6 @@ private class TranscodeSession(
         GLES30.glUniform1i(recLevelLoc, 2)
         drawQuad(recPosLoc, recTexLoc)
 
-        // Pass 3B: Reconstruct R1 = remap(L1) + Inverse-SAO(G1) + Expand(R2)
         pool.beginWrite("R1")
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
@@ -3377,7 +3359,6 @@ private class TranscodeSession(
         GLES30.glUniform1i(recLevelLoc, 1)
         drawQuad(recPosLoc, recTexLoc)
 
-        // Pass 4: R0 Reconstruct + Chou-Li JND Micro-Contrast + Shadow Recovery + OKLab Vibrancy -> work
         pool.beginWrite("work")
         GLES20.glUseProgram(clarityGradeProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -3397,7 +3378,6 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgShadowLoc, 0.14f)
         drawQuad(cgPosLoc, cgTexLoc)
 
-        // Pass 5: 3x3 Patch SSIM + YCoCg Variance Clipping Temporal Stabilizer -> currPingName
         pool.beginWrite(currPingName)
         GLES20.glUseProgram(temporalSsimProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -3416,7 +3396,6 @@ private class TranscodeSession(
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         }
 
-        // Pass 6: Linear -> BT.709 OETF + 1-sample TPDF IGN +-0.25 LSB Dither -> FBO 0
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(blitProgram)
