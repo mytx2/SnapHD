@@ -29,19 +29,21 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
+import com.snaphd.fingerprint.Mp4FingerprintSpoofer
+import com.snaphd.fingerprint.SpoofOptions
+import com.snaphd.fingerprint.SpoofProfile
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.text.SimpleDateFormat
 import java.util.Arrays
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
@@ -233,228 +235,80 @@ class VideoOptimizer(context: Context) {
     }
 }
 
-private object Mp4FastStart {
+private object SpoofPublisher {
+    private const val TAG = "SnapHD-Spoof"
+    private const val READY_SUBDIR = "SnapHD_Ready"
 
-    private const val MAX_FASTSTART_BYTES = 512L * 1024L * 1024L
+    fun publishToReadyFolder(
+        context: Context,
+        rawFile: File,
+        displayName: String,
+        dateTakenMs: Long
+    ): Uri {
+        val spoofedFile = File(context.cacheDir, "snaphd_spoofed_${System.nanoTime()}.mp4")
+        val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(Date(dateTakenMs))
+        val profile = SpoofProfile.IPHONE_16_PRO_MAX.copy(creationDateIso8601 = isoNow)
 
-    private data class AtomInfo(
-        val type: String,
-        val offset: Long,
-        val size: Long,
-        val headerSize: Int
-    )
+        val spoofResult = Mp4FingerprintSpoofer.spoof(
+            input = rawFile,
+            output = spoofedFile,
+            options = SpoofOptions(profile = profile)
+        )
+        spoofResult.onFailure { err ->
+            Log.w(TAG, "Spoof fallback to raw MP4: ${err.message}")
+        }
 
-    fun relocateMoovIfNeeded(context: Context, uri: Uri) {
+        val sourceToPublish = if (spoofResult.isSuccess && spoofedFile.exists() && spoofedFile.length() > 0L) {
+            spoofedFile
+        } else {
+            rawFile
+        }
+
         val resolver = context.contentResolver
-        var pfd: ParcelFileDescriptor? = null
-        var tmpInput: File? = null
-        var tmpOutput: File? = null
-        try {
-            pfd = resolver.openFileDescriptor(uri, "r") ?: return
-            val totalSize = pfd.statSize
-            if (totalSize <= 16L || totalSize > MAX_FASTSTART_BYTES) {
-                pfd.close()
-                pfd = null
-                return
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DATE_TAKEN, dateTakenMs)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$READY_SUBDIR")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
             }
+        }
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val uri = resolver.insert(collection, values) ?: throw IOException("MediaStore insert failed")
 
-            tmpInput = File.createTempFile("snaphd_fs_in_", ".mp4", context.cacheDir)
-            FileInputStream(pfd.fileDescriptor).use { input ->
-                FileOutputStream(tmpInput).use { output ->
+        try {
+            val outStream = resolver.openOutputStream(uri) ?: throw IOException("openOutputStream failed")
+            outStream.use { out ->
+                FileInputStream(sourceToPublish).use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val read = input.read(buf)
                         if (read <= 0) break
-                        output.write(buf, 0, read)
+                        out.write(buf, 0, read)
                     }
+                    out.flush()
                 }
             }
-            pfd.close()
-            pfd = null
-
-            val atoms = ArrayList<AtomInfo>()
-            RandomAccessFile(tmpInput, "r").use { raf ->
-                var pos = 0L
-                val fileLen = raf.length()
-                val header = ByteArray(16)
-                while (pos + 8L <= fileLen) {
-                    raf.seek(pos)
-                    raf.readFully(header, 0, 8)
-                    val size32 = readUInt32(header, 0)
-                    val type = String(header, 4, 4, Charsets.US_ASCII)
-                    var hdrSize = 8
-                    var boxSize = size32
-                    if (size32 == 1L) {
-                        if (pos + 16L > fileLen) break
-                        raf.readFully(header, 8, 8)
-                        boxSize = readInt64(header, 8)
-                        hdrSize = 16
-                    } else if (size32 == 0L) {
-                        boxSize = fileLen - pos
-                    }
-                    if (boxSize < hdrSize.toLong() || pos + boxSize > fileLen) break
-                    atoms.add(AtomInfo(type, pos, boxSize, hdrSize))
-                    pos += boxSize
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                    put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
                 }
+                resolver.update(uri, done, null, null)
             }
-
-            val mdatIdx = atoms.indexOfFirst { it.type == "mdat" }
-            val moovIdx = atoms.indexOfFirst { it.type == "moov" }
-            if (mdatIdx < 0 || moovIdx < 0 || moovIdx < mdatIdx) return
-
-            val moovAtom = atoms[moovIdx]
-            if (moovAtom.size > 32L * 1024L * 1024L) return
-
-            val moovBytes = ByteArray(moovAtom.size.toInt())
-            RandomAccessFile(tmpInput, "r").use { raf ->
-                raf.seek(moovAtom.offset)
-                raf.readFully(moovBytes)
-            }
-
-            val delta = moovAtom.size
-            if (!patchChunkOffsets(moovBytes, moovAtom.headerSize, moovBytes.size, delta)) {
-                return
-            }
-
-            tmpOutput = File.createTempFile("snaphd_fs_out_", ".mp4", context.cacheDir)
-            RandomAccessFile(tmpInput, "r").use { rafIn ->
-                FileOutputStream(tmpOutput).use { out ->
-                    for (atom in atoms) {
-                        if (atom.type == "ftyp") {
-                            copyRange(rafIn, out, atom.offset, atom.size)
-                        }
-                    }
-                    out.write(moovBytes)
-                    for (atom in atoms) {
-                        if (atom.type == "ftyp" || atom.type == "moov") continue
-                        copyRange(rafIn, out, atom.offset, atom.size)
-                    }
-                }
-            }
-
-            val outPfd = resolver.openFileDescriptor(uri, "rwt") ?: return
-            outPfd.use { target ->
-                FileInputStream(tmpOutput).use { input ->
-                    FileOutputStream(target.fileDescriptor).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            output.write(buf, 0, read)
-                        }
-                        output.fd.sync()
-                    }
-                }
-            }
-        } catch (_: Exception) {
+            return uri
+        } catch (e: Exception) {
+            try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+            throw e
         } finally {
-            try { pfd?.close() } catch (_: Exception) {}
-            try { tmpInput?.delete() } catch (_: Exception) {}
-            try { tmpOutput?.delete() } catch (_: Exception) {}
+            try { if (spoofedFile.exists()) spoofedFile.delete() } catch (_: Exception) {}
+            try { if (rawFile.exists()) rawFile.delete() } catch (_: Exception) {}
         }
-    }
-
-    private fun copyRange(raf: RandomAccessFile, out: FileOutputStream, offset: Long, length: Long) {
-        raf.seek(offset)
-        val buf = ByteArray(64 * 1024)
-        var remaining = length
-        while (remaining > 0L) {
-            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-            val read = raf.read(buf, 0, toRead)
-            if (read <= 0) break
-            out.write(buf, 0, read)
-            remaining -= read.toLong()
-        }
-    }
-
-    private fun patchChunkOffsets(buf: ByteArray, start: Int, end: Int, delta: Long): Boolean {
-        var pos = start
-        while (pos + 8 <= end) {
-            val size32 = readUInt32(buf, pos)
-            val type = String(buf, pos + 4, 4, Charsets.US_ASCII)
-            var hdrSize = 8
-            var boxSize = size32
-            if (size32 == 1L) {
-                if (pos + 16 > end) return false
-                boxSize = readInt64(buf, pos + 8)
-                hdrSize = 16
-            } else if (size32 == 0L) {
-                boxSize = (end - pos).toLong()
-            }
-            if (boxSize < hdrSize.toLong() || pos + boxSize > end) return false
-            val boxEnd = pos + boxSize.toInt()
-            val bodyStart = pos + hdrSize
-            when (type) {
-                "trak", "mdia", "minf", "stbl", "edts", "udta", "meta" -> {
-                    val containerStart = if (type == "meta") bodyStart + 4 else bodyStart
-                    if (containerStart < boxEnd) {
-                        if (!patchChunkOffsets(buf, containerStart, boxEnd, delta)) return false
-                    }
-                }
-                "stco" -> {
-                    if (bodyStart + 8 > boxEnd) return false
-                    val count = readUInt32(buf, bodyStart + 4).toInt()
-                    val tableStart = bodyStart + 8
-                    if (tableStart + count * 4 > boxEnd) return false
-                    for (i in 0 until count) {
-                        val entryOff = tableStart + i * 4
-                        val oldVal = readUInt32(buf, entryOff)
-                        val newVal = oldVal + delta
-                        if (newVal > 0xFFFF_FFFFL) return false
-                        writeUInt32(buf, entryOff, newVal)
-                    }
-                }
-                "co64" -> {
-                    if (bodyStart + 8 > boxEnd) return false
-                    val count = readUInt32(buf, bodyStart + 4).toInt()
-                    val tableStart = bodyStart + 8
-                    if (tableStart + count * 8 > boxEnd) return false
-                    for (i in 0 until count) {
-                        val entryOff = tableStart + i * 8
-                        val oldVal = readInt64(buf, entryOff)
-                        writeInt64(buf, entryOff, oldVal + delta)
-                    }
-                }
-            }
-            pos = boxEnd
-        }
-        return true
-    }
-
-    private fun readUInt32(buf: ByteArray, off: Int): Long {
-        return ((buf[off].toLong() and 0xFFL) shl 24) or
-            ((buf[off + 1].toLong() and 0xFFL) shl 16) or
-            ((buf[off + 2].toLong() and 0xFFL) shl 8) or
-            (buf[off + 3].toLong() and 0xFFL)
-    }
-
-    private fun writeUInt32(buf: ByteArray, off: Int, value: Long) {
-        buf[off] = ((value ushr 24) and 0xFFL).toByte()
-        buf[off + 1] = ((value ushr 16) and 0xFFL).toByte()
-        buf[off + 2] = ((value ushr 8) and 0xFFL).toByte()
-        buf[off + 3] = (value and 0xFFL).toByte()
-    }
-
-    private fun readInt64(buf: ByteArray, off: Int): Long {
-        return ((buf[off].toLong() and 0xFFL) shl 56) or
-            ((buf[off + 1].toLong() and 0xFFL) shl 48) or
-            ((buf[off + 2].toLong() and 0xFFL) shl 40) or
-            ((buf[off + 3].toLong() and 0xFFL) shl 32) or
-            ((buf[off + 4].toLong() and 0xFFL) shl 24) or
-            ((buf[off + 5].toLong() and 0xFFL) shl 16) or
-            ((buf[off + 6].toLong() and 0xFFL) shl 8) or
-            (buf[off + 7].toLong() and 0xFFL)
-    }
-
-    private fun writeInt64(buf: ByteArray, off: Int, value: Long) {
-        buf[off] = ((value ushr 56) and 0xFFL).toByte()
-        buf[off + 1] = ((value ushr 48) and 0xFFL).toByte()
-        buf[off + 2] = ((value ushr 40) and 0xFFL).toByte()
-        buf[off + 3] = ((value ushr 32) and 0xFFL).toByte()
-        buf[off + 4] = ((value ushr 24) and 0xFFL).toByte()
-        buf[off + 5] = ((value ushr 16) and 0xFFL).toByte()
-        buf[off + 6] = ((value ushr 8) and 0xFFL).toByte()
-        buf[off + 7] = (value and 0xFFL).toByte()
     }
 }
 
@@ -553,7 +407,6 @@ private object Mp4Splitter {
                     context, inputUri, videoTrackIndex, audioTrackIndex,
                     videoFormat, audioFormat, part.startUs, part.endUs, name, stamp + idx
                 )
-                Mp4FastStart.relocateMoovIfNeeded(context, partUri)
                 createdUris.add(partUri)
             }
             try {
@@ -581,25 +434,8 @@ private object Mp4Splitter {
         displayName: String,
         dateTakenMs: Long
     ): Uri {
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.DATE_TAKEN, dateTakenMs)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SnapHD")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-        }
-        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        }
-        val uri = resolver.insert(collection, values) ?: throw IOException("MediaStore insert failed")
-
+        val rawPartFile = File(context.cacheDir, "snaphd_part_raw_${System.nanoTime()}.mp4")
         val extractor = MediaExtractor()
-        var pfd: ParcelFileDescriptor? = null
         var muxer: MediaMuxer? = null
         try {
             extractor.setDataSource(context, inputUri, null)
@@ -607,8 +443,7 @@ private object Mp4Splitter {
             if (audioTrackIndex >= 0) extractor.selectTrack(audioTrackIndex)
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-            pfd = resolver.openFileDescriptor(uri, "rw") ?: throw IOException("openFileDescriptor failed")
-            muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = MediaMuxer(rawPartFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer.setOrientationHint(0)
             val videoOut = muxer.addTrack(videoFormat)
             val audioOut = if (audioFormat != null && audioTrackIndex >= 0) muxer.addTrack(audioFormat) else -1
@@ -652,19 +487,12 @@ private object Mp4Splitter {
             muxer.stop()
             muxer.release()
             muxer = null
-            pfd.close()
-            pfd = null
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
-            }
-            return uri
+            return SpoofPublisher.publishToReadyFolder(context, rawPartFile, displayName, dateTakenMs)
         } catch (e: Exception) {
             try { muxer?.stop() } catch (_: Exception) {}
             try { muxer?.release() } catch (_: Exception) {}
-            try { pfd?.close() } catch (_: Exception) {}
-            try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+            try { if (rawPartFile.exists()) rawPartFile.delete() } catch (_: Exception) {}
             throw e
         } finally {
             try { extractor.release() } catch (_: Exception) {}
@@ -782,7 +610,6 @@ private class TemporalProbe(private val n: Int = 16) {
 
 private object FpsAuto {
     private const val VIDEO_BPS = 5_800_000.0
-    private const val OUT_PIXELS = 1280.0 * 720.0
     private const val QP_PER_DOUBLE = 6.0
     private const val DROP_MIN_QP = 2.5
     private const val JUDDER_QP_MOT = 2.0
@@ -806,6 +633,8 @@ private object FpsAuto {
         stats: StreamStats,
         srcW: Int,
         srcH: Int,
+        outW: Int,
+        outH: Int,
         codecFactor: Double,
         probe: TemporalProbe.Result,
         targetBps: Double = VIDEO_BPS
@@ -821,8 +650,10 @@ private object FpsAuto {
         } else {
             1.0
         }
+        val outPixels = (outW.toDouble() * outH.toDouble()).coerceAtLeast(1.0)
+        val srcPixels = (srcW.toDouble() * srcH.toDouble()).coerceAtLeast(1.0)
         val need60 = stats.pBitsP75 * codecFactor *
-            (OUT_PIXELS / (srcW.toDouble() * srcH.toDouble()).coerceAtLeast(1.0)).pow(RES_EXP) *
+            (outPixels / srcPixels).pow(RES_EXP) *
             QUALITY_RELAX * dark
 
         val rho = probe.rho.coerceIn(0.5, 1.0)
@@ -1008,7 +839,7 @@ void main() {
 }
 """.trimIndent()
 
-// Tiny 16x16 nearest probe for TemporalProbe (runs on first 9 frames in FPS_AUTO).
+// Tiny 16x16 nearest probe for TemporalProbe (runs on 9 frames at 1/3 duration in FPS_AUTO).
 private val TEMPORAL_PROBE_SHADER = """
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
@@ -2376,8 +2207,7 @@ private class TranscodeSession(
     private val uvTmpA = FloatArray(4)
     private val uvTmpB = FloatArray(4)
 
-    private var outputUri: Uri? = null
-    private var outputPfd: ParcelFileDescriptor? = null
+    private var rawOutputFile: File? = null
     private var muxer: MediaMuxer? = null
     private var muxerStarted = false
     private var videoTrackIndex = -1
@@ -2507,7 +2337,6 @@ private class TranscodeSession(
             setupGlProgramsAndPool()
             runDecodeLoop()
             val savedUri = finishOutput()
-            Mp4FastStart.relocateMoovIfNeeded(context, savedUri)
             succeeded = true
             onProgress(100)
             return savedUri
@@ -2630,7 +2459,16 @@ private class TranscodeSession(
 
             val codecFactor = FpsAuto.codecFactorFor(inputVideoFormat.getString(MediaFormat.KEY_MIME))
             val targetBps = if (isStoryTarget) 40_000_000.0 else 5_800_000.0
-            outFps = FpsAuto.decide(stats, codedWidth, codedHeight, codecFactor, probeResult, targetBps)
+            outFps = FpsAuto.decide(
+                stats = stats,
+                srcW = codedWidth,
+                srcH = codedHeight,
+                outW = outWidth,
+                outH = outHeight,
+                codecFactor = codecFactor,
+                probe = probeResult,
+                targetBps = targetBps
+            )
             if (outFps == 30 && probeResult.luma < 0.18) {
                 useDropBlend = true
                 blendTauX = maxOf(0.01f, 1.5f * probeResult.sadMedian)
@@ -2690,6 +2528,9 @@ private class TranscodeSession(
         var idle = 0
 
         try {
+            if (durationUs > 3_000_000L) {
+                ex.seekTo(durationUs / 3L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            }
             while (decoded < PROBE_FRAMES && idle < 200) {
                 if (!inputDone) {
                     val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
@@ -2790,30 +2631,9 @@ private class TranscodeSession(
     }
 
     private fun createOutput() {
-        val now = System.currentTimeMillis()
-        val resolver = context.contentResolver
-        val prefix = if (options.outputTarget == OutputTarget.STORY_4K) "SnapHD_Story" else "SnapHD"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "${prefix}_$now.mp4")
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.DATE_TAKEN, now)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SnapHD")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-        }
-        val collection: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        }
-        val uri = resolver.insert(collection, values)
-            ?: throw IllegalStateException("MediaStore insert failed")
-        outputUri = uri
-        val pfd = resolver.openFileDescriptor(uri, "rw")
-            ?: throw IllegalStateException("Cannot open the output file")
-        outputPfd = pfd
-        val mux = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val rawFile = File(context.cacheDir, "snaphd_raw_${System.nanoTime()}.mp4")
+        rawOutputFile = rawFile
+        val mux = MediaMuxer(rawFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         mux.setOrientationHint(0)
         muxer = mux
     }
@@ -2852,27 +2672,27 @@ private class TranscodeSession(
         muxerStarted = false
         mux.release()
         muxer = null
-        outputPfd?.close()
-        outputPfd = null
 
-        val uri = outputUri!!
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val done = ContentValues().apply {
-                put(MediaStore.Video.Media.IS_PENDING, 0)
-                put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
-            }
-            context.contentResolver.update(uri, done, null, null)
-        }
-        return uri
+        val rawFile = rawOutputFile ?: throw IllegalStateException("Missing raw output file")
+        val now = System.currentTimeMillis()
+        val prefix = if (options.outputTarget == OutputTarget.STORY_4K) "SnapHD_Story" else "SnapHD"
+        val savedUri = SpoofPublisher.publishToReadyFolder(
+            context = context,
+            rawFile = rawFile,
+            displayName = "${prefix}_$now.mp4",
+            dateTakenMs = now
+        )
+        rawOutputFile = null
+        return savedUri
     }
 
     private fun discardOutput() {
-        val uri = outputUri ?: return
+        val rawFile = rawOutputFile ?: return
         try {
-            context.contentResolver.delete(uri, null, null)
+            if (rawFile.exists()) rawFile.delete()
         } catch (_: Exception) {
         }
-        outputUri = null
+        rawOutputFile = null
     }
 
     private fun buildEncoderFormat(
@@ -2906,7 +2726,7 @@ private class TranscodeSession(
         )
         f.setInteger(MediaFormat.KEY_BIT_RATE, requestedBps)
         f.setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
         f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
         f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -3969,8 +3789,6 @@ private class TranscodeSession(
         muxerStarted = false
         try { muxer?.release() } catch (_: Exception) {}
         muxer = null
-        try { outputPfd?.close() } catch (_: Exception) {}
-        outputPfd = null
         try { videoExtractor?.release() } catch (_: Exception) {}
         videoExtractor = null
         audioSource?.release()
