@@ -24,11 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import com.example.snaphq.video.ColorPreset
-import com.example.snaphq.video.OptimizeOptions
-import com.example.snaphq.video.OutputTarget
-import com.example.snaphq.video.ShareMode
-import com.example.snaphq.video.VideoOptimizer
+import java.util.concurrent.Executors
 
 private val COLOR_BG = Color.parseColor("#0E1117")
 private val COLOR_CARD = Color.parseColor("#1A1F2B")
@@ -41,7 +37,7 @@ private val COLOR_OK = Color.parseColor("#6BFF9E")
 
 class MainActivity : ComponentActivity() {
 
-    private val optimizer by lazy { VideoOptimizer(applicationContext) }
+    private val workerExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var targetGroup: RadioGroup
     private lateinit var platformGroup: RadioGroup
@@ -79,6 +75,11 @@ class MainActivity : ComponentActivity() {
         setContentView(buildUi())
         refreshControls()
         if (savedInstanceState == null) handleIncomingIntent(intent)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        workerExecutor.shutdownNow()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -158,10 +159,9 @@ class MainActivity : ComponentActivity() {
         val fps = if (platformGroup.checkedRadioButtonId == fps60RadioId) 60 else 30
         val preset = presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
         return OptimizeOptions(
-            targetFps = fps,
+            outputTarget = target,
             colorPreset = preset,
-            shareMode = ShareMode.DIRECT_CHAT_SEND,
-            outputTarget = target
+            targetFps = fps
         )
     }
 
@@ -171,35 +171,51 @@ class MainActivity : ComponentActivity() {
             return
         }
         val options = currentOptions()
+        val total = uris.size
         setBusy(true)
         progressBar.progress = 0
         statusText.setTextColor(COLOR_TEXT_DIM)
-        statusText.text = if (uris.size > 1) {
-            "جارٍ التحسين: فيديو 1 من ${uris.size} — 0%"
+        statusText.text = if (total > 1) {
+            "جارٍ التحسين: فيديو 1 من $total — 0%"
         } else {
             "جارٍ التحسين… 0%"
         }
 
-        optimizer.optimizeBatch(
-            sourceUris = uris,
-            options = options,
-            onProgress = { index, total, percent ->
-                if (isFinishing || isDestroyed) return@optimizeBatch
-                progressBar.progress = percent
-                statusText.setTextColor(COLOR_TEXT_DIM)
-                statusText.text = if (total > 1) {
-                    "جارٍ التحسين: فيديو $index من $total — $percent%"
-                } else if (percent >= 100) {
-                    "اكتمل التحسين 100%"
-                } else {
-                    "جارٍ التحسين… $percent%"
+        workerExecutor.execute {
+            val outputs = ArrayList<Uri>()
+            var failedCount = 0
+
+            for ((idx, uri) in uris.withIndex()) {
+                val currentNum = idx + 1
+                try {
+                    val outUri = VideoOptimizer.optimize(
+                        context = applicationContext,
+                        sourceUri = uri,
+                        options = options,
+                        onProgress = { percent ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                progressBar.progress = percent
+                                statusText.setTextColor(COLOR_TEXT_DIM)
+                                statusText.text = if (total > 1) {
+                                    "جارٍ التحسين: فيديو $currentNum من $total — $percent%"
+                                } else if (percent >= 100) {
+                                    "اكتمل التحسين 100%"
+                                } else {
+                                    "جارٍ التحسين… $percent%"
+                                }
+                            }
+                        }
+                    )
+                    outputs.add(outUri)
+                } catch (e: Exception) {
+                    failedCount++
+                    android.util.Log.e("SnapHD", "Optimization failed", e)
                 }
-            },
-            onItemError = { _, error ->
-                android.util.Log.e("SnapHD", "Optimization failed", error)
-            },
-            onComplete = { outputs, failedCount ->
-                if (isFinishing || isDestroyed) return@optimizeBatch
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 setBusy(false)
                 if (outputs.isEmpty()) {
                     statusText.setTextColor(COLOR_ERROR)
@@ -214,10 +230,38 @@ class MainActivity : ComponentActivity() {
                         "تم حفظ ${outputs.size} مقاطع في Movies/SnapHD ✓"
                     }
                     val suffix = if (failedCount > 0) " (فشل $failedCount)" else ""
-                    statusText.text = "$base$suffix — جارٍ الإرسال"
+                    statusText.text = "$base$suffix"
+                    shareToSnapchat(outputs)
                 }
             }
-        )
+        }
+    }
+
+    private fun shareToSnapchat(outputs: List<Uri>) {
+        if (outputs.isEmpty()) return
+        val shareIntent = if (outputs.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, outputs.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "video/mp4"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(outputs))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+        try {
+            val directSnap = Intent(shareIntent).setPackage("com.snapchat.android")
+            startActivity(directSnap)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent.createChooser(shareIntent, "إرسال إلى سناب شات"))
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun setBusy(busy: Boolean) {
