@@ -79,6 +79,11 @@ class VideoOptimizer(context: Context) {
     interface Callback {
         fun onProgress(percent: Int) {}
         fun onSuccess(savedUri: Uri)
+        fun onSuccessAll(savedUris: List<Uri>) {
+            if (savedUris.isNotEmpty()) {
+                onSuccess(savedUris.first())
+            }
+        }
         fun onError(exception: Exception)
     }
 
@@ -100,7 +105,19 @@ class VideoOptimizer(context: Context) {
                 }
                 val savedUri = session.execute()
                 val finalUris = Mp4Splitter.splitIfNeeded(appContext, savedUri)
-                mainHandler.post { callback.onSuccess(finalUris.first()) }
+                mainHandler.post {
+                    if (finalUris.isNotEmpty() && options.shareMode == ShareMode.DIRECT_CHAT_SEND) {
+                        try {
+                            if (finalUris.size == 1) {
+                                shareToSnapchat(finalUris.first())
+                            } else {
+                                shareMultipleToSnapchat(finalUris)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    callback.onSuccessAll(finalUris)
+                }
             } catch (t: Throwable) {
                 val error: Exception = if (t is Exception) t else RuntimeException(t)
                 mainHandler.post { callback.onError(error) }
@@ -298,7 +315,7 @@ private object Mp4Splitter {
         val videoFormat: MediaFormat
         val audioFormat: MediaFormat?
         val durationUs: Long
-        val keyframePtsUs = ArrayList<Long>()
+        val rawKeyframes = ArrayList<Long>()
 
         try {
             probe.setDataSource(context, inputUri, null)
@@ -337,7 +354,7 @@ private object Mp4Splitter {
                 val pts = probe.sampleTime
                 if (pts < 0L) break
                 if ((probe.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                    keyframePtsUs.add(pts)
+                    rawKeyframes.add(pts)
                 }
                 if (!probe.advance()) break
             }
@@ -345,6 +362,7 @@ private object Mp4Splitter {
             try { probe.release() } catch (_: Exception) {}
         }
 
+        val keyframePtsUs = rawKeyframes.distinct().sorted()
         if (keyframePtsUs.size <= 1) return listOf(inputUri)
 
         data class Part(val startUs: Long, val endUs: Long)
@@ -430,6 +448,7 @@ private object Mp4Splitter {
                 4 * 1024 * 1024
             }
             val buffer = ByteBuffer.allocateDirect(maxInput)
+            var actualStartUs = -1L
 
             while (true) {
                 val sampleTime = extractor.sampleTime
@@ -437,7 +456,19 @@ private object Mp4Splitter {
                 if (endUs != Long.MAX_VALUE && sampleTime >= endUs + END_MARGIN_US) break
 
                 val trackIndex = extractor.sampleTrackIndex
-                if (sampleTime < startUs || (endUs != Long.MAX_VALUE && sampleTime >= endUs)) {
+                val flags = extractor.sampleFlags
+                val isKey = (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+
+                if (actualStartUs < 0L) {
+                    if (trackIndex == videoTrackIndex && isKey && sampleTime >= startUs - 50_000L) {
+                        actualStartUs = sampleTime
+                    } else {
+                        if (!extractor.advance()) break
+                        continue
+                    }
+                }
+
+                if (sampleTime < actualStartUs || (endUs != Long.MAX_VALUE && sampleTime >= endUs)) {
                     if (!extractor.advance()) break
                     continue
                 }
@@ -446,9 +477,7 @@ private object Mp4Splitter {
                 val size = extractor.readSampleData(buffer, 0)
                 if (size < 0) break
 
-                val flags = extractor.sampleFlags
-                val shiftedPts = sampleTime - startUs
-                val isKey = (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                val shiftedPts = (sampleTime - actualStartUs).coerceAtLeast(0L)
                 bufferInfo.set(0, size, shiftedPts, if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
 
                 val outTrack = if (trackIndex == videoTrackIndex) videoOut else audioOut
@@ -1250,7 +1279,8 @@ void main() {
         addLuma += limitDelta(saoDelta, clamp(yBase + addLuma, 0.0, 1.0));
     }
 
-    fragColor = vec4(recon + vec3(addLuma), lap.a);
+    vec3 outRgb = (yBase > 1.0e-4) ? (recon * ((yBase + addLuma) / yBase)) : (recon + vec3(addLuma));
+    fragColor = vec4(outRgb, lap.a);
 }
 """.trimIndent()
 
@@ -1449,7 +1479,7 @@ void main() {
     float sigma = sqrt((dot(dv, dv) + dc * dc) * 0.2);
 
     float L2 = adaptiveLumaGrade(L, lumaBlur, sigma, uMicroContrast, uShadowLift);
-    rgbGam = clamp(rgbGam + vec3(L2 - L), 0.0, 1.0);
+    rgbGam = (L > 1.0e-4) ? clamp(rgbGam * (L2 / L), 0.0, 1.0) : clamp(rgbGam + vec3(L2 - L), 0.0, 1.0);
     rgbLin = pow(max(rgbGam, vec3(1.0e-5)), vec3(2.2));
 
     if (uVibrancy > 0.0) {
@@ -1590,7 +1620,7 @@ void main() {
 }
 """.trimIndent()
 
-// Pass 6: Linear BT.709 -> BT.709 OETF + 1-sample TPDF IGN +-0.50 LSB Monochrome Dither -> FBO 0.
+// Pass 6: Linear BT.709 -> BT.709 OETF + 1-sample TPDF IGN +-0.25 LSB Monochrome Dither -> FBO 0.
 private val BLIT_OETF_DITHER_SHADER = """
 #version 300 es
 precision highp float;
@@ -1624,7 +1654,7 @@ void main() {
     ivec2 maxCoord = textureSize(sTex, 0) - 1;
     vec3 lin = texelFetch(sTex, clamp(coord, ivec2(0), maxCoord), 0).rgb;
     vec3 col = linearToBt709(lin);
-    float d = 0.50 * triRemap(ign(vec2(coord)));
+    float d = 0.25 * triRemap(ign(vec2(coord)));
     col = clamp(col + vec3(d / 255.0), 0.0, 1.0);
     fragColor = vec4(col, 1.0);
 }
@@ -2163,7 +2193,7 @@ private class TranscodeSession(
     private var w3 = 135
     private var h3 = 240
     private var outFps = 60
-    private var bitRate = 22_000_000
+    private var bitRate = 9_500_000
     private var timeBaseUs = 0L
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
@@ -2443,7 +2473,7 @@ private class TranscodeSession(
                 probe = probeResult,
                 targetBps = targetBps
             )
-            if (outFps == 30 && probeResult.luma < 0.18) {
+            if (outFps == 30 && probeResult.luma >= 0.18) {
                 useDropBlend = true
                 blendTauX = maxOf(0.01f, 1.5f * probeResult.sadMedian)
                 blendTauY = maxOf(0.03f, 4.0f * probeResult.sadMedian)
@@ -2457,7 +2487,7 @@ private class TranscodeSession(
         bitRate = if (isStoryTarget) {
             if (outFps == 60) 40_000_000 else 28_000_000
         } else {
-            if (outFps == 60) 22_000_000 else 14_000_000
+            if (outFps == 60) 9_500_000 else 7_500_000
         }
     }
 
@@ -3386,7 +3416,7 @@ private class TranscodeSession(
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         }
 
-        // Pass 6: Linear -> BT.709 OETF + 1-sample TPDF IGN +-0.50 LSB Dither -> FBO 0
+        // Pass 6: Linear -> BT.709 OETF + 1-sample TPDF IGN +-0.25 LSB Dither -> FBO 0
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(blitProgram)
