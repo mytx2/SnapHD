@@ -1134,17 +1134,18 @@ void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     ivec2 max0  = textureSize(uL0Tex, 0) - 1;
 
-    vec3 c0   = max(texelFetch(uL0Tex, clamp(coord, ivec2(0), max0), 0).rgb, vec3(0.0));
+    vec3 lap0 = texelFetch(uL0Tex, clamp(coord, ivec2(0), max0), 0).rgb;
     vec3 base = expandPolyphase(uR1Tex, coord);
+    vec3 c0   = max(base + lap0, vec3(0.0));
 
     float Y  = dot(c0, LUMA709);
     float L  = linToGam(Y);
     float Lb = linToGam(dot(base, LUMA709));
 
-    vec3 sR = max(texelFetch(uL0Tex, clamp(coord + ivec2( 1,  0), ivec2(0), max0), 0).rgb, vec3(0.0));
-    vec3 sL = max(texelFetch(uL0Tex, clamp(coord + ivec2(-1,  0), ivec2(0), max0), 0).rgb, vec3(0.0));
-    vec3 sD = max(texelFetch(uL0Tex, clamp(coord + ivec2( 0,  1), ivec2(0), max0), 0).rgb, vec3(0.0));
-    vec3 sU = max(texelFetch(uL0Tex, clamp(coord + ivec2( 0, -1), ivec2(0), max0), 0).rgb, vec3(0.0));
+    vec3 sR = max(expandPolyphase(uR1Tex, coord + ivec2( 1,  0)) + texelFetch(uL0Tex, clamp(coord + ivec2( 1,  0), ivec2(0), max0), 0).rgb, vec3(0.0));
+    vec3 sL = max(expandPolyphase(uR1Tex, coord + ivec2(-1,  0)) + texelFetch(uL0Tex, clamp(coord + ivec2(-1,  0), ivec2(0), max0), 0).rgb, vec3(0.0));
+    vec3 sD = max(expandPolyphase(uR1Tex, coord + ivec2( 0,  1)) + texelFetch(uL0Tex, clamp(coord + ivec2( 0,  1), ivec2(0), max0), 0).rgb, vec3(0.0));
+    vec3 sU = max(expandPolyphase(uR1Tex, coord + ivec2( 0, -1)) + texelFetch(uL0Tex, clamp(coord + ivec2( 0, -1), ivec2(0), max0), 0).rgb, vec3(0.0));
 
     float n1 = linToGam(dot(sR, LUMA709));
     float n2 = linToGam(dot(sL, LUMA709));
@@ -2228,10 +2229,10 @@ private class TranscodeSession(
         GLES30.glGenTextures(1, texArr, 0)
         probeTex = texArr[0]
         GLES30.glBindTexture(GLES20.GL_TEXTURE_2D, probeTex)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexImage2D(
             GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, PROBE_SIZE, PROBE_SIZE, 0,
             GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
