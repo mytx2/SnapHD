@@ -32,18 +32,13 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
-import com.snaphd.fingerprint.Mp4FingerprintSpoofer
-import com.snaphd.fingerprint.SpoofOptions
-import com.snaphd.fingerprint.SpoofProfile
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.text.SimpleDateFormat
 import java.util.Arrays
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
@@ -236,7 +231,6 @@ class VideoOptimizer(context: Context) {
 }
 
 private object SpoofPublisher {
-    private const val TAG = "SnapHD-Spoof"
     private const val READY_SUBDIR = "SnapHD_Ready"
 
     fun publishToReadyFolder(
@@ -245,25 +239,6 @@ private object SpoofPublisher {
         displayName: String,
         dateTakenMs: Long
     ): Uri {
-        val spoofedFile = File(context.cacheDir, "snaphd_spoofed_${System.nanoTime()}.mp4")
-        val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(Date(dateTakenMs))
-        val profile = SpoofProfile.IPHONE_16_PRO_MAX.copy(creationDateIso8601 = isoNow)
-
-        val spoofResult = Mp4FingerprintSpoofer.spoof(
-            input = rawFile,
-            output = spoofedFile,
-            options = SpoofOptions(profile = profile)
-        )
-        spoofResult.onFailure { err ->
-            Log.w(TAG, "Spoof fallback to raw MP4: ${err.message}")
-        }
-
-        val sourceToPublish = if (spoofResult.isSuccess && spoofedFile.exists() && spoofedFile.length() > 0L) {
-            spoofedFile
-        } else {
-            rawFile
-        }
-
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -284,7 +259,7 @@ private object SpoofPublisher {
         try {
             val outStream = resolver.openOutputStream(uri) ?: throw IOException("openOutputStream failed")
             outStream.use { out ->
-                FileInputStream(sourceToPublish).use { input ->
+                FileInputStream(rawFile).use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val read = input.read(buf)
@@ -306,7 +281,6 @@ private object SpoofPublisher {
             try { resolver.delete(uri, null, null) } catch (_: Exception) {}
             throw e
         } finally {
-            try { if (spoofedFile.exists()) spoofedFile.delete() } catch (_: Exception) {}
             try { if (rawFile.exists()) rawFile.delete() } catch (_: Exception) {}
         }
     }
