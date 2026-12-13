@@ -27,7 +27,6 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -86,8 +85,9 @@ object PhotoOptimizer {
         return try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val exif = ExifInterface(stream)
-                exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 100)
-                    .coerceAtLeast(50)
+                val rawIso = exif.getAttribute("PhotographicSensitivity")
+                    ?: exif.getAttribute("ISOSpeedRatings")
+                rawIso?.trim()?.split(',', ' ')?.firstOrNull()?.toIntOrNull()?.coerceAtLeast(50) ?: 100
             } ?: 100
         } catch (_: Exception) {
             100
@@ -421,8 +421,8 @@ private class PhotoGlSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrc"), 0)
-        GLES30.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uAxis"), axis)
-        GLES30.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrcLen"), srcLen)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uAxis"), axis)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrcLen"), srcLen)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(lanczosProg, "uRatio"), ratio)
         drawQuad(lanczosProg)
     }
@@ -441,8 +441,8 @@ private class PhotoGlSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uSrc"), 0)
-        GLES30.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uIsP3"), isP3)
-        GLES30.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uToOkLab"), toOkLab)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uIsP3"), isP3)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uToOkLab"), toOkLab)
         drawQuad(colorConvProg)
     }
 
