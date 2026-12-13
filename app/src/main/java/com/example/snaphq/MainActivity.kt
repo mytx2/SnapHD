@@ -187,11 +187,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         val preset = currentPreset()
-        val videoOptions = OptimizeOptions(
-            outputTarget = OutputTarget.STREAK_1080P,
-            colorPreset = preset,
-            targetFps = FPS_AUTO
-        )
+        val videoOptions = OptimizeOptions(colorPreset = preset)
         val total = uris.size
         setBusy(true)
         progressBar.progress = 0
@@ -670,12 +666,15 @@ private object PhotoOptimizer {
                 val y0 = yPlane[idx]
                 val xL = max(0, x - 1)
                 val xR = min(w - 1, x + 1)
-                val blur = (yPlane[yUp + x] + yPlane[yDn + x] + yPlane[yMid + xL] + yPlane[yMid + xR]) * 0.25f
+                val blur = (
+                    2f * (yPlane[yUp + x] + yPlane[yDn + x] + yPlane[yMid + xL] + yPlane[yMid + xR]) +
+                        yPlane[yUp + xL] + yPlane[yUp + xR] + yPlane[yDn + xL] + yPlane[yDn + xR]
+                    ) * (1f / 12f)
                 val detail = (y0 - blur).coerceIn(-0.08f, 0.08f)
 
                 val lutIdx = (y0 * 255f).roundToInt().coerceIn(0, 255)
                 val midMask = 4f * y0 * (1f - y0)
-                val targetY = (lumaLut[lutIdx] + detail * 0.34f * midMask).coerceIn(0f, 1f)
+                val targetY = (lumaLut[lutIdx] + detail * 0.36f * midMask).coerceIn(0f, 1f)
                 val scale = if (y0 > 1e-4f) (targetY / y0).coerceIn(0.65f, 1.45f) else 1f
 
                 r = (r * scale).coerceIn(0f, 1f)
