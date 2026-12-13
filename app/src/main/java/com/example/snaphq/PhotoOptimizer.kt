@@ -104,12 +104,7 @@ object PhotoOptimizer {
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.isMutableRequired = false
                 val cs = info.colorSpace
-                val isHdr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    info.isHighDynamicRange
-                } else {
-                    false
-                }
-                if (!isHdr && cs == p3Space) {
+                if (cs == p3Space) {
                     isP3 = true
                 } else {
                     decoder.setTargetColorSpace(srgbSpace)
