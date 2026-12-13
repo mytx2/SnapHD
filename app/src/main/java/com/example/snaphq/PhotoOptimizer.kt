@@ -1,0 +1,980 @@
+package com.example.snaphq
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES20
+import android.opengl.GLES30
+import android.opengl.GLUtils
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+object PhotoOptimizer {
+
+    private const val TARGET_SHORT_EDGE = 1080
+    private const val TARGET_LONG_EDGE = 1920
+    private const val SOFT_BYTE_BUDGET = 2_200_000
+
+    fun optimize(
+        context: Context,
+        sourceUri: Uri,
+        preset: ColorPreset,
+        onProgress: (Int) -> Unit = {}
+    ): Uri {
+        onProgress(5)
+        val iso = readIso(context, sourceUri)
+        val decoded = decodeSource(context, sourceUri)
+        onProgress(25)
+
+        val srcBitmap = decoded.bitmap
+        val outBitmap: Bitmap
+        try {
+            val (dstW, dstH) = computeTargetDims(srcBitmap.width, srcBitmap.height)
+            outBitmap = PhotoGlSession(
+                srcBitmap = srcBitmap,
+                isP3 = decoded.isP3,
+                dstW = dstW,
+                dstH = dstH,
+                iso = iso,
+                preset = preset,
+                onProgress = onProgress
+            ).execute()
+        } finally {
+            if (!srcBitmap.isRecycled) srcBitmap.recycle()
+        }
+
+        val jpegBytes = try {
+            encodeCleanJpeg(outBitmap)
+        } finally {
+            if (!outBitmap.isRecycled) outBitmap.recycle()
+        }
+        onProgress(92)
+
+        val savedUri = saveJpegToGallery(context, jpegBytes)
+        onProgress(100)
+        return savedUri
+    }
+
+    private data class DecodedPhoto(
+        val bitmap: Bitmap,
+        val isP3: Boolean
+    )
+
+    private fun readIso(context: Context, uri: Uri): Int {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val exif = ExifInterface(stream)
+                exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 100)
+                    .coerceAtLeast(50)
+            } ?: 100
+        } catch (_: Exception) {
+            100
+        }
+    }
+
+    private fun decodeSource(context: Context, uri: Uri): DecodedPhoto {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val p3Space = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+            val srgbSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+            var isP3 = false
+            val src = ImageDecoder.createSource(context.contentResolver, uri)
+            val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+                val cs = info.colorSpace
+                val isHdr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    info.isHighDynamicRange
+                } else {
+                    false
+                }
+                if (!isHdr && cs == p3Space) {
+                    isP3 = true
+                } else {
+                    decoder.setTargetColorSpace(srgbSpace)
+                    isP3 = false
+                }
+            }
+            val finalBmp = if (bmp.config != Bitmap.Config.ARGB_8888) {
+                val converted = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                bmp.recycle()
+                converted
+            } else {
+                bmp
+            }
+            return DecodedPhoto(finalBmp, isP3)
+        } else {
+            val orientation = try {
+                context.contentResolver.openInputStream(uri)?.use { s ->
+                    ExifInterface(s).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            } catch (_: Exception) {
+                ExifInterface.ORIENTATION_NORMAL
+            }
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val raw = context.contentResolver.openInputStream(uri)?.use { s ->
+                BitmapFactory.decodeStream(s, null, opts)
+            } ?: throw IllegalStateException("تعذر قراءة الصورة")
+            val rotated = applyExifOrientation(raw, orientation)
+            if (rotated !== raw) raw.recycle()
+            return DecodedPhoto(rotated, false)
+        }
+    }
+
+    private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.preScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                m.postRotate(90f)
+                m.preScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                m.postRotate(270f)
+                m.preScale(-1f, 1f)
+            }
+            else -> return src
+        }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
+    private fun evenDim(v: Int): Int = (((v + 1) / 2) * 2).coerceAtLeast(16)
+
+    private fun computeTargetDims(srcW: Int, srcH: Int): Pair<Int, Int> {
+        val scale = if (srcW > srcH) {
+            min(1f, min(TARGET_LONG_EDGE.toFloat() / srcW, TARGET_SHORT_EDGE.toFloat() / srcH))
+        } else if (srcH > srcW) {
+            min(1f, min(TARGET_SHORT_EDGE.toFloat() / srcW, TARGET_LONG_EDGE.toFloat() / srcH))
+        } else {
+            min(1f, TARGET_SHORT_EDGE.toFloat() / srcW)
+        }
+        val outW = evenDim((srcW * scale).roundToInt())
+        val outH = evenDim((srcH * scale).roundToInt())
+        return outW to outH
+    }
+
+    private fun encodeCleanJpeg(bitmap: Bitmap): ByteArray {
+        val baos = ByteArrayOutputStream()
+        var quality = 94
+        while (quality >= 88) {
+            baos.reset()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            if (baos.size() <= SOFT_BYTE_BUDGET) break
+            quality -= 2
+        }
+        return baos.toByteArray()
+    }
+
+    private fun saveJpegToGallery(context: Context, bytes: ByteArray): Uri {
+        val now = System.currentTimeMillis()
+        val displayName = "SnapHD_Photo_$now.jpg"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/SnapHD")
+                put(MediaStore.Images.Media.DATE_TAKEN, now)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("فشل إنشاء سجل الصورة")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                } ?: throw IllegalStateException("فشل حفظ الصورة")
+                val done = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
+                return uri
+            } catch (e: Exception) {
+                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val picsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            val outDir = File(picsDir, "SnapHD").apply { if (!exists()) mkdirs() }
+            val outFile = File(outDir, displayName)
+            FileOutputStream(outFile).use { it.write(bytes) }
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(outFile.absolutePath),
+                arrayOf("image/jpeg"),
+                null
+            )
+            return Uri.fromFile(outFile)
+        }
+    }
+}
+
+private class PhotoGlSession(
+    private val srcBitmap: Bitmap,
+    private val isP3: Boolean,
+    private val dstW: Int,
+    private val dstH: Int,
+    private val iso: Int,
+    private val preset: ColorPreset,
+    private val onProgress: (Int) -> Unit
+) {
+
+    private companion object {
+        const val EGL_OPENGL_ES3_BIT_KHR = 0x0040
+    }
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var lanczosProg = 0
+    private var colorConvProg = 0
+    private var wienerProg = 0
+    private var gaussProg = 0
+    private var finalGradeProg = 0
+
+    private val textures = IntArray(8)
+    private val fbos = IntArray(8)
+    private var allocatedCount = 0
+
+    private val quadVerts: FloatBuffer = createFloatBuffer(
+        floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+    )
+    private val quadTex: FloatBuffer = createFloatBuffer(
+        floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
+    )
+
+    fun execute(): Bitmap {
+        try {
+            initEgl()
+            compilePrograms()
+            onProgress(40)
+
+            val srcW = srcBitmap.width
+            val srcH = srcBitmap.height
+
+            val srcTex = uploadSourceSrgb(srcBitmap)
+            val tmpH = allocFbo(0, dstW, srcH, halfFloat = true)
+            val linearResampled = allocFbo(1, dstW, dstH, halfFloat = true)
+            val workBase = allocFbo(2, dstW, dstH, halfFloat = true)
+
+            runLanczosPass(srcTex, tmpH.fbo, dstW, srcH, axis = 0, srcLen = srcW, ratio = srcW.toFloat() / dstW)
+            runLanczosPass(tmpH.tex, linearResampled.fbo, dstW, dstH, axis = 1, srcLen = srcH, ratio = srcH.toFloat() / dstH)
+            GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0)
+            onProgress(55)
+
+            val toOkLab = if (preset == ColorPreset.SNAPHD_VIVID) 1 else 0
+            runColorConvertPass(linearResampled.tex, workBase.fbo, dstW, dstH, isP3 = if (isP3) 1 else 0, toOkLab = toOkLab)
+            onProgress(65)
+
+            val outTarget = allocFbo(3, dstW, dstH, halfFloat = false)
+
+            if (preset == ColorPreset.NATURAL) {
+                runFinalOutputPass(
+                    g0Tex = workBase.tex,
+                    g1Tex = workBase.tex,
+                    g2Tex = workBase.tex,
+                    g3Tex = workBase.tex,
+                    dstFbo = outTarget.fbo,
+                    vivid = false
+                )
+            } else {
+                val wienerOut = allocFbo(4, dstW, dstH, halfFloat = true)
+                runWienerPass(workBase.tex, wienerOut.fbo, dstW, dstH, iso)
+                onProgress(72)
+
+                val w1 = ((dstW + 1) / 2).coerceAtLeast(1)
+                val h1 = ((dstH + 1) / 2).coerceAtLeast(1)
+                val w2 = ((w1 + 1) / 2).coerceAtLeast(1)
+                val h2 = ((h1 + 1) / 2).coerceAtLeast(1)
+                val w3 = ((w2 + 1) / 2).coerceAtLeast(1)
+                val h3 = ((h2 + 1) / 2).coerceAtLeast(1)
+
+                val g1 = allocFbo(5, w1, h1, halfFloat = true)
+                val g2 = allocFbo(6, w2, h2, halfFloat = true)
+                val g3 = allocFbo(7, w3, h3, halfFloat = true)
+
+                runGaussReduce2D(wienerOut.tex, g1.fbo, w1, h1)
+                runGaussReduce2D(g1.tex, g2.fbo, w2, h2)
+                runGaussReduce2D(g2.tex, g3.fbo, w3, h3)
+                onProgress(80)
+
+                runFinalOutputPass(
+                    g0Tex = wienerOut.tex,
+                    g1Tex = g1.tex,
+                    g2Tex = g2.tex,
+                    g3Tex = g3.tex,
+                    dstFbo = outTarget.fbo,
+                    vivid = true
+                )
+            }
+
+            onProgress(86)
+            return readBackBitmap(outTarget.fbo, dstW, dstH)
+        } finally {
+            release()
+        }
+    }
+
+    private data class FboSlot(val tex: Int, val fbo: Int)
+
+    private fun allocFbo(slot: Int, w: Int, h: Int, halfFloat: Boolean): FboSlot {
+        val tArr = IntArray(1)
+        val fArr = IntArray(1)
+        GLES30.glGenTextures(1, tArr, 0)
+        GLES30.glGenFramebuffers(1, fArr, 0)
+        val tex = tArr[0]
+        val fbo = fArr[0]
+        textures[slot] = tex
+        fbos[slot] = fbo
+        if (slot + 1 > allocatedCount) allocatedCount = slot + 1
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        if (halfFloat) {
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
+            )
+        } else {
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, tex, 0
+        )
+        if (halfFloat && GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        return FboSlot(tex, fbo)
+    }
+
+    private fun uploadSourceSrgb(bitmap: Bitmap): Int {
+        val texArr = IntArray(1)
+        GLES30.glGenTextures(1, texArr, 0)
+        val tex = texArr[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_SRGB8_ALPHA8, bitmap, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        return tex
+    }
+
+    private fun runLanczosPass(
+        srcTex: Int,
+        dstFbo: Int,
+        w: Int,
+        h: Int,
+        axis: Int,
+        srcLen: Int,
+        ratio: Float
+    ) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(lanczosProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrc"), 0)
+        GLES30.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uAxis"), axis)
+        GLES30.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrcLen"), srcLen)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(lanczosProg, "uRatio"), ratio)
+        drawQuad(lanczosProg)
+    }
+
+    private fun runColorConvertPass(
+        srcTex: Int,
+        dstFbo: Int,
+        w: Int,
+        h: Int,
+        isP3: Int,
+        toOkLab: Int
+    ) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(colorConvProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uSrc"), 0)
+        GLES30.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uIsP3"), isP3)
+        GLES30.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uToOkLab"), toOkLab)
+        drawQuad(colorConvProg)
+    }
+
+    private fun runWienerPass(srcTex: Int, dstFbo: Int, w: Int, h: Int, iso: Int) {
+        val isoFactor = when {
+            iso <= 120 -> 0.55f
+            iso <= 300 -> 1.0f
+            iso <= 600 -> 1.45f
+            iso <= 1200 -> 2.0f
+            else -> 2.6f
+        }
+        val sigmaL = 0.0038f * isoFactor
+        val sigmaC = sigmaL * 1.55f
+        val mixL = if (iso <= 120) 0.35f else 0.62f
+        val mixC = 0.72f
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(wienerProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(wienerProg, "uSrc"), 0)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uSigmaL"), sigmaL)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uSigmaC"), sigmaC)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uMixL"), mixL)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uMixC"), mixC)
+        drawQuad(wienerProg)
+    }
+
+    private fun runGaussReduce2D(srcTex: Int, dstFbo: Int, w: Int, h: Int) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(gaussProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(gaussProg, "uSrc"), 0)
+        drawQuad(gaussProg)
+    }
+
+    private fun runFinalOutputPass(
+        g0Tex: Int,
+        g1Tex: Int,
+        g2Tex: Int,
+        g3Tex: Int,
+        dstFbo: Int,
+        vivid: Boolean
+    ) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, dstW, dstH)
+        GLES20.glUseProgram(finalGradeProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g0Tex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG0"), 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g1Tex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG1"), 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g2Tex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG2"), 2)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g3Tex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG3"), 3)
+        GLES30.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uVivid"), if (vivid) 1 else 0)
+        drawQuad(finalGradeProg)
+        for (i in 3 downTo 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        }
+    }
+
+    private fun readBackBitmap(fbo: Int, w: Int, h: Int): Bitmap {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+        buf.rewind()
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.copyPixelsFromBuffer(buf)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return out
+    }
+
+    private fun drawQuad(program: Int) {
+        val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
+        val texLoc = GLES20.glGetAttribLocation(program, "aTextureCoord")
+        quadVerts.position(0)
+        quadTex.position(0)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 8, quadVerts)
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 8, quadTex)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(texLoc)
+    }
+
+    private fun initEgl() {
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (display == EGL14.EGL_NO_DISPLAY) throw RuntimeException("No EGL display")
+        eglDisplay = display
+        val ver = IntArray(2)
+        if (!EGL14.eglInitialize(display, ver, 0, ver, 1)) throw RuntimeException("eglInitialize failed")
+
+        val cfgAttribs = intArrayOf(
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
+            EGL14.EGL_NONE
+        )
+        val cfgs = arrayOfNulls<EGLConfig>(1)
+        val numCfg = IntArray(1)
+        if (!EGL14.eglChooseConfig(display, cfgAttribs, 0, cfgs, 0, 1, numCfg, 0) || numCfg[0] <= 0) {
+            throw RuntimeException("No EGL ES3 config")
+        }
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+        val ctx = EGL14.eglCreateContext(display, cfgs[0]!!, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+        if (ctx == EGL14.EGL_NO_CONTEXT) throw RuntimeException("eglCreateContext failed")
+        eglContext = ctx
+
+        val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+        val surf = EGL14.eglCreatePbufferSurface(display, cfgs[0]!!, pbufAttribs, 0)
+        if (surf == EGL14.EGL_NO_SURFACE) throw RuntimeException("eglCreatePbufferSurface failed")
+        eglSurface = surf
+
+        if (!EGL14.eglMakeCurrent(display, surf, surf, ctx)) {
+            throw RuntimeException("eglMakeCurrent failed")
+        }
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+    }
+
+    private fun compilePrograms() {
+        lanczosProg = createProgram(VERTEX_SHADER, LANCZOS_SHADER)
+        colorConvProg = createProgram(VERTEX_SHADER, COLOR_CONVERT_SHADER)
+        wienerProg = createProgram(VERTEX_SHADER, OKLAB_WIENER_SHADER)
+        gaussProg = createProgram(VERTEX_SHADER, GAUSS_REDUCE_2D_SHADER)
+        finalGradeProg = createProgram(VERTEX_SHADER, FINAL_GRADE_SHADER)
+    }
+
+    private fun createProgram(vsSrc: String, fsSrc: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
+        val prog = GLES20.glCreateProgram()
+        GLES20.glAttachShader(prog, vs)
+        GLES20.glAttachShader(prog, fs)
+        GLES20.glLinkProgram(prog)
+        val ok = IntArray(1)
+        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, ok, 0)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        if (ok[0] != GLES20.GL_TRUE) {
+            val log = GLES20.glGetProgramInfoLog(prog)
+            GLES20.glDeleteProgram(prog)
+            throw RuntimeException("Shader link failed: $log")
+        }
+        return prog
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val sh = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(sh, src)
+        GLES20.glCompileShader(sh)
+        val ok = IntArray(1)
+        GLES20.glGetShaderiv(sh, GLES20.GL_COMPILE_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(sh)
+            GLES20.glDeleteShader(sh)
+            throw RuntimeException("Shader compile failed: $log")
+        }
+        return sh
+    }
+
+    private fun createFloatBuffer(values: FloatArray): FloatBuffer {
+        return ByteBuffer.allocateDirect(values.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(values)
+                position(0)
+            }
+    }
+
+    private fun release() {
+        try {
+            val progs = intArrayOf(lanczosProg, colorConvProg, wienerProg, gaussProg, finalGradeProg)
+            for (p in progs) if (p != 0) GLES20.glDeleteProgram(p)
+            if (allocatedCount > 0) {
+                GLES30.glDeleteFramebuffers(allocatedCount, fbos, 0)
+                GLES30.glDeleteTextures(allocatedCount, textures, 0)
+            }
+        } catch (_: Exception) {}
+        try {
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(
+                    eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
+                )
+                if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                EGL14.eglReleaseThread()
+                EGL14.eglTerminate(eglDisplay)
+            }
+        } catch (_: Exception) {}
+        eglDisplay = EGL14.EGL_NO_DISPLAY
+        eglContext = EGL14.EGL_NO_CONTEXT
+        eglSurface = EGL14.EGL_NO_SURFACE
+    }
+}
+
+private val VERTEX_SHADER = """
+#version 300 es
+in vec4 aPosition;
+in vec4 aTextureCoord;
+out vec2 vTexCoord;
+void main() {
+    gl_Position = aPosition;
+    vTexCoord = aTextureCoord.xy;
+}
+""".trimIndent()
+
+private val LANCZOS_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uSrc;
+uniform int uAxis;
+uniform int uSrcLen;
+uniform float uRatio;
+out vec4 fragColor;
+
+float lz(float x) {
+    x = abs(x);
+    if (x < 1e-4) return 1.0;
+    if (x >= 3.0) return 0.0;
+    float p = 3.14159265 * x;
+    return 3.0 * sin(p) * sin(p / 3.0) / (p * p);
+}
+
+void main() {
+    ivec2 dst = ivec2(gl_FragCoord.xy);
+    int dstPos = (uAxis == 0) ? dst.x : dst.y;
+    float f = max(uRatio, 1.0);
+    if (abs(uRatio - 1.0) < 1e-3) {
+        ivec2 maxC = textureSize(uSrc, 0) - 1;
+        fragColor = vec4(texelFetch(uSrc, clamp(dst, ivec2(0), maxC), 0).rgb, 1.0);
+        return;
+    }
+
+    float c = (float(dstPos) + 0.5) * uRatio - 0.5;
+    int R = min(int(ceil(3.0 * f)), 24);
+    int centerI = int(floor(c));
+
+    vec3 acc = vec3(0.0);
+    vec3 lo = vec3(1e9);
+    vec3 hi = vec3(-1e9);
+    float ws = 0.0;
+
+    for (int k = -24; k <= 24; ++k) {
+        if (k < -R || k > R) continue;
+        int i = centerI + k;
+        float dist = float(i) - c;
+        float w = lz(dist / f);
+        int ci = clamp(i, 0, uSrcLen - 1);
+        ivec2 p = (uAxis == 0) ? ivec2(ci, dst.y) : ivec2(dst.x, ci);
+        vec3 s = texelFetch(uSrc, p, 0).rgb;
+        acc += s * w;
+        ws += w;
+        if (abs(dist) < f) {
+            lo = min(lo, s);
+            hi = max(hi, s);
+        }
+    }
+    vec3 res = clamp(acc / max(ws, 1e-6), lo, hi);
+    fragColor = vec4(res, 1.0);
+}
+""".trimIndent()
+
+private val COLOR_CONVERT_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uSrc;
+uniform int uIsP3;
+uniform int uToOkLab;
+out vec4 fragColor;
+
+const mat3 P3_TO_SRGB = mat3(
+   1.2249401, -0.0420569, -0.0196376,
+  -0.2249404,  1.0420571, -0.0786361,
+   0.0,        0.0,        1.0982735
+);
+
+vec3 gamutCompress(vec3 c) {
+    float Y  = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float mn = min(c.r, min(c.g, c.b));
+    float mx = max(c.r, max(c.g, c.b));
+    float t = 1.0;
+    if (mn < 0.0) t = min(t, Y / max(Y - mn, 1e-6));
+    if (mx > 1.0) t = min(t, (1.0 - Y) / max(mx - Y, 1e-6));
+    return clamp(vec3(Y) + (c - vec3(Y)) * t, 0.0, 1.0);
+}
+
+float cbrt1(float x) {
+    return sign(x) * pow(abs(x), 1.0 / 3.0);
+}
+
+vec3 linearToOKLab(vec3 c) {
+    float l = dot(c, vec3(0.4122214708, 0.5363325363, 0.0514459929));
+    float m = dot(c, vec3(0.2119034982, 0.6806995451, 0.1073969566));
+    float s = dot(c, vec3(0.0883024619, 0.2817188376, 0.6299787005));
+    l = cbrt1(l); m = cbrt1(m); s = cbrt1(s);
+    return vec3(
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    );
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    ivec2 maxC = textureSize(uSrc, 0) - 1;
+    vec3 rgb = texelFetch(uSrc, clamp(coord, ivec2(0), maxC), 0).rgb;
+    if (uIsP3 == 1) {
+        rgb = gamutCompress(P3_TO_SRGB * rgb);
+    } else {
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
+    if (uToOkLab == 1) {
+        fragColor = vec4(linearToOKLab(rgb), 1.0);
+    } else {
+        fragColor = vec4(rgb, 1.0);
+    }
+}
+""".trimIndent()
+
+private val OKLAB_WIENER_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uSrc;
+uniform float uSigmaL;
+uniform float uSigmaC;
+uniform float uMixL;
+uniform float uMixC;
+out vec4 fragColor;
+
+void main() {
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    ivec2 maxC = textureSize(uSrc, 0) - 1;
+    vec3 center = texelFetch(uSrc, clamp(coord, ivec2(0), maxC), 0).rgb;
+
+    vec3 sum = vec3(0.0);
+    vec3 sumSq = vec3(0.0);
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            vec3 s = texelFetch(uSrc, clamp(coord + ivec2(dx, dy), ivec2(0), maxC), 0).rgb;
+            sum += s;
+            sumSq += s * s;
+        }
+    }
+    vec3 mean = sum * 0.04;
+    vec3 var = max(sumSq * 0.04 - mean * mean, vec3(0.0));
+
+    float wL = max(var.x - uSigmaL * uSigmaL, 0.0) / max(var.x, 1e-6);
+    float outL = mix(center.x, mean.x + wL * (center.x - mean.x), uMixL);
+
+    vec2 sigC2 = vec2(uSigmaC * uSigmaC);
+    vec2 wC = max(var.yz - sigC2, vec2(0.0)) / max(var.yz, vec2(1e-6));
+    vec2 outAB = mix(center.yz, mean.yz + wC * (center.yz - mean.yz), uMixC);
+
+    fragColor = vec4(outL, outAB, 1.0);
+}
+""".trimIndent()
+
+private val GAUSS_REDUCE_2D_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uSrc;
+out vec4 fragColor;
+
+void main() {
+    ivec2 dst = ivec2(gl_FragCoord.xy);
+    ivec2 maxC = textureSize(uSrc, 0) - 1;
+    ivec2 base = dst * 2;
+    const float w[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+
+    float acc = 0.0;
+    for (int ky = -2; ky <= 2; ++ky) {
+        float wy = w[ky + 2];
+        for (int kx = -2; kx <= 2; ++kx) {
+            float wx = w[kx + 2];
+            ivec2 p = clamp(base + ivec2(kx, ky), ivec2(0), maxC);
+            acc += (wx * wy) * texelFetch(uSrc, p, 0).x;
+        }
+    }
+    fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+""".trimIndent()
+
+private val FINAL_GRADE_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uG0;
+uniform sampler2D uG1;
+uniform sampler2D uG2;
+uniform sampler2D uG3;
+uniform int uVivid;
+out vec4 fragColor;
+
+const float SKIN_H = 0.8726646;
+
+float expandL(sampler2D tex, ivec2 dstCoord) {
+    ivec2 m = dstCoord >> 1;
+    ivec2 p = dstCoord & 1;
+    ivec2 maxC = textureSize(tex, 0) - 1;
+    vec3 wx = (p.x == 0) ? vec3(0.125, 0.750, 0.125) : vec3(0.0, 0.500, 0.500);
+    vec3 wy = (p.y == 0) ? vec3(0.125, 0.750, 0.125) : vec3(0.0, 0.500, 0.500);
+
+    float acc = 0.0;
+    for (int ky = -1; ky <= 1; ++ky) {
+        float wyk = wy[ky + 1];
+        if (wyk == 0.0) continue;
+        for (int kx = -1; kx <= 1; ++kx) {
+            float wxk = wx[kx + 1];
+            if (wxk == 0.0) continue;
+            acc += (wxk * wyk) * texelFetch(tex, clamp(m + ivec2(kx, ky), ivec2(0), maxC), 0).x;
+        }
+    }
+    return acc;
+}
+
+float remapBand(float d, float gain, float tau, float L, float skin) {
+    float a = d / tau;
+    float g = 1.0 + (gain - 1.0) * exp(-a * a);
+    g *= smoothstep(0.04, 0.14, L) * (1.0 - smoothstep(0.88, 0.99, L));
+    g = 1.0 + (g - 1.0) * (1.0 - 0.55 * skin);
+    return clamp(d * (g - 1.0), -0.06, 0.06);
+}
+
+vec3 okLabToLinear(vec3 c) {
+    float l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+    float m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+    float s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+    l = l * l * l; m = m * m * m; s = s * s * s;
+    return vec3(
+         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    );
+}
+
+vec3 gamutCompress(vec3 c) {
+    float Y  = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float mn = min(c.r, min(c.g, c.b));
+    float mx = max(c.r, max(c.g, c.b));
+    float t = 1.0;
+    if (mn < 0.0) t = min(t, Y / max(Y - mn, 1e-6));
+    if (mx > 1.0) t = min(t, (1.0 - Y) / max(mx - Y, 1e-6));
+    return clamp(vec3(Y) + (c - vec3(Y)) * t, 0.0, 1.0);
+}
+
+vec3 srgbOetf(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    ivec2 max0 = textureSize(uG0, 0) - 1;
+    vec3 g0 = texelFetch(uG0, clamp(coord, ivec2(0), max0), 0).rgb;
+
+    vec3 linearRgb;
+    if (uVivid == 0) {
+        linearRgb = g0;
+    } else {
+        float L = g0.x;
+        vec2 ab = g0.yz;
+        float C = length(ab);
+        float h = atan(ab.y, ab.x + 1e-7);
+
+        float hueD = abs(atan(sin(h - SKIN_H), cos(h - SKIN_H)));
+        float skin = (1.0 - smoothstep(0.32, 0.78, hueD))
+                   * smoothstep(0.02, 0.05, C) * (1.0 - smoothstep(0.14, 0.21, C))
+                   * smoothstep(0.28, 0.44, L);
+
+        float g1Up = expandL(uG1, coord);
+        float g2Up = expandL(uG2, coord >> 1);
+        float g3Up = expandL(uG3, coord >> 2);
+
+        float b0 = L - g1Up;
+        float b1 = g1Up - g2Up;
+        float b2 = g2Up - g3Up;
+
+        float dL = remapBand(b0, 1.24, 0.055, L, skin)
+                 + remapBand(b1, 1.14, 0.085, L, skin)
+                 + remapBand(b2, 1.06, 0.125, L, skin);
+
+        float sCurve = 0.055 * L * (1.0 - L) * (L - 0.46);
+        float shadowLift = 0.045 * smoothstep(0.04, 0.16, L) * (1.0 - smoothstep(0.22, 0.48, L));
+        float Lout = clamp(L + dL + sCurve + shadowLift, 0.0, 1.0);
+
+        float vib = 0.11 * (1.0 - smoothstep(0.10, 0.30, C));
+        vib *= (1.0 - 0.75 * skin);
+        vib *= (1.0 - smoothstep(0.90, 0.99, Lout));
+
+        vec2 abOut = ab * (1.0 + vib);
+        float dC = length(abOut) - C;
+        Lout = clamp(Lout - 0.14 * max(dC, 0.0), 0.0, 1.0);
+
+        linearRgb = gamutCompress(okLabToLinear(vec3(Lout, abOut)));
+    }
+
+    vec3 outSrgb = srgbOetf(linearRgb);
+    float luma = dot(outSrgb, vec3(0.2126, 0.7152, 0.0722));
+    float grad = length(vec2(dFdx(luma), dFdy(luma)));
+    float smoothMask = 1.0 - smoothstep(0.004, 0.02, grad);
+    float tpdf = ign(vec2(coord)) + ign(vec2(coord) + vec2(17.3, 29.1)) - 1.0;
+    float amp = (uVivid == 1) ? 0.40 : 0.32;
+    outSrgb = clamp(outSrgb + vec3(tpdf * amp * smoothMask / 255.0), 0.0, 1.0);
+
+    fragColor = vec4(outSrgb, 1.0);
+}
+""".trimIndent()
