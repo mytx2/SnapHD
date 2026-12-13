@@ -34,7 +34,7 @@ object PhotoOptimizer {
 
     private const val TARGET_SHORT_EDGE = 1080
     private const val TARGET_LONG_EDGE = 1920
-    private const val SOFT_BYTE_BUDGET = 2_200_000
+    private const val SOFT_BYTE_BUDGET = 2_400_000
 
     fun optimize(
         context: Context,
@@ -180,8 +180,8 @@ object PhotoOptimizer {
 
     private fun encodeCleanJpeg(bitmap: Bitmap): ByteArray {
         val baos = ByteArrayOutputStream()
-        var quality = 94
-        while (quality >= 88) {
+        var quality = 95
+        while (quality >= 89) {
             baos.reset()
             bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
             if (baos.size() <= SOFT_BYTE_BUDGET) break
@@ -443,16 +443,16 @@ private class PhotoGlSession(
 
     private fun runWienerPass(srcTex: Int, dstFbo: Int, w: Int, h: Int, iso: Int) {
         val isoFactor = when {
-            iso <= 120 -> 0.55f
-            iso <= 300 -> 1.0f
-            iso <= 600 -> 1.45f
-            iso <= 1200 -> 2.0f
-            else -> 2.6f
+            iso <= 120 -> 0.50f
+            iso <= 300 -> 0.90f
+            iso <= 600 -> 1.35f
+            iso <= 1200 -> 1.85f
+            else -> 2.40f
         }
-        val sigmaL = 0.0038f * isoFactor
-        val sigmaC = sigmaL * 1.55f
-        val mixL = if (iso <= 120) 0.35f else 0.62f
-        val mixC = 0.72f
+        val sigmaL = 0.0032f * isoFactor
+        val sigmaC = sigmaL * 1.40f
+        val mixL = if (iso <= 120) 0.22f else 0.45f
+        val mixC = 0.42f
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
@@ -500,7 +500,7 @@ private class PhotoGlSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g3Tex)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG3"), 3)
-        GLES30.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uVivid"), if (vivid) 1 else 0)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uVivid"), if (vivid) 1 else 0)
         drawQuad(finalGradeProg)
         for (i in 3 downTo 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
@@ -795,15 +795,18 @@ void main() {
 
     vec3 sum = vec3(0.0);
     vec3 sumSq = vec3(0.0);
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+        float wy = (dy == 0) ? 2.0 : 1.0;
+        for (int dx = -1; dx <= 1; ++dx) {
+            float wx = (dx == 0) ? 2.0 : 1.0;
+            float w = wx * wy;
             vec3 s = texelFetch(uSrc, clamp(coord + ivec2(dx, dy), ivec2(0), maxC), 0).rgb;
-            sum += s;
-            sumSq += s * s;
+            sum += s * w;
+            sumSq += (s * s) * w;
         }
     }
-    vec3 mean = sum * 0.04;
-    vec3 var = max(sumSq * 0.04 - mean * mean, vec3(0.0));
+    vec3 mean = sum * 0.0625;
+    vec3 var = max(sumSq * 0.0625 - mean * mean, vec3(0.0));
 
     float wL = max(var.x - uSigmaL * uSigmaL, 0.0) / max(var.x, 1e-6);
     float outL = mix(center.x, mean.x + wL * (center.x - mean.x), uMixL);
@@ -882,7 +885,7 @@ float remapBand(float d, float gain, float tau, float L, float skin) {
     float g = 1.0 + (gain - 1.0) * exp(-a * a);
     g *= smoothstep(0.04, 0.14, L) * (1.0 - smoothstep(0.88, 0.99, L));
     g = 1.0 + (g - 1.0) * (1.0 - 0.55 * skin);
-    return clamp(d * (g - 1.0), -0.06, 0.06);
+    return clamp(d * (g - 1.0), -0.095, 0.095);
 }
 
 vec3 okLabToLinear(vec3 c) {
@@ -943,22 +946,22 @@ void main() {
         float b1 = g1Up - g2Up;
         float b2 = g2Up - g3Up;
 
-        float dL = remapBand(b0, 1.24, 0.055, L, skin)
-                 + remapBand(b1, 1.14, 0.085, L, skin)
-                 + remapBand(b2, 1.06, 0.125, L, skin);
+        float dL = remapBand(b0, 1.52, 0.070, L, skin)
+                 + remapBand(b1, 1.32, 0.105, L, skin)
+                 + remapBand(b2, 1.14, 0.150, L, skin);
 
-        float sCurve = 0.055 * L * (1.0 - L) * (L - 0.46);
-        float shadowLift = 0.045 * smoothstep(0.04, 0.16, L) * (1.0 - smoothstep(0.22, 0.48, L));
-        float Lout = clamp(L + dL + sCurve + shadowLift, 0.0, 1.0);
+        // تعميق الظلال وإزالة الطبقة الرمادية الباهتة بدون طمس السواد
+        float shadowDepth = -0.048 * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
+        // إبراز الميدتون بوضوح مع حماية الإضاءة العالية من الحرق
+        float midPop = 0.032 * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
+        float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
 
-        float vib = 0.11 * (1.0 - smoothstep(0.10, 0.30, C));
-        vib *= (1.0 - 0.75 * skin);
-        vib *= (1.0 - smoothstep(0.90, 0.99, Lout));
+        // تشبع ذكي يعوض فقدان P3 ويحمي ألوان البشرة
+        float vib = 0.12 + 0.38 * (1.0 - smoothstep(0.14, 0.36, C));
+        vib *= (1.0 - 0.82 * skin);
+        vib *= (1.0 - smoothstep(0.89, 0.99, Lout));
 
         vec2 abOut = ab * (1.0 + vib);
-        float dC = length(abOut) - C;
-        Lout = clamp(Lout - 0.14 * max(dC, 0.0), 0.0, 1.0);
-
         linearRgb = gamutCompress(okLabToLinear(vec3(Lout, abOut)));
     }
 
@@ -967,7 +970,7 @@ void main() {
     float grad = length(vec2(dFdx(luma), dFdy(luma)));
     float smoothMask = 1.0 - smoothstep(0.004, 0.02, grad);
     float tpdf = ign(vec2(coord)) + ign(vec2(coord) + vec2(17.3, 29.1)) - 1.0;
-    float amp = (uVivid == 1) ? 0.40 : 0.32;
+    float amp = (uVivid == 1) ? 0.36 : 0.25;
     outSrgb = clamp(outSrgb + vec3(tpdf * amp * smoothMask / 255.0), 0.0, 1.0);
 
     fragColor = vec4(outSrgb, 1.0);
