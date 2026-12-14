@@ -215,7 +215,7 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Throwable) {
                     failedCount++
                     if (firstFailure == null) {
-                        firstFailure = "${e.javaClass.simpleName} - ${e.message ?: "No detail"}"
+                        firstFailure = "${e.javaClass.simpleName} - ${e.message}"
                     }
                     android.util.Log.e("SnapHD", "Optimization failed for $uri", e)
                 }
@@ -237,7 +237,7 @@ class MainActivity : ComponentActivity() {
                         outputs.size == 1 -> "تم حفظ الفيديو في Movies/SnapHD ✓"
                         else -> "تم حفظ ${outputs.size} ملفات في SnapHD ✓"
                     }
-                    val suffix = if (failedCount > 0) " (فشل $failedCount)" else ""
+                    val suffix = if (failedCount > 0) " (فشل $failedCount: ${firstFailure ?: "Unknown error"})" else ""
                     statusText.text = "$base$suffix"
                     shareToSnapchat(outputs)
                 }
