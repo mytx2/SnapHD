@@ -2,7 +2,7 @@ name: Build SnapHD APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'experiment/cfr-timegrid-stage0' ]
   workflow_dispatch:
 
 jobs:
@@ -23,6 +23,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Run JVM unit tests
+        run: gradle testDebugUnitTest --no-daemon
 
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
