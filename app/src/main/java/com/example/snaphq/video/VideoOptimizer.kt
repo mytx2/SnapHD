@@ -1,5 +1,7 @@
 package com.example.snaphq
 
+import com.example.snaphq.video.timing.SourceFpsPolicy
+
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.SurfaceTexture
@@ -2132,51 +2134,23 @@ private class TranscodeSession(
 
     private fun resolveAdaptiveFps() {
         val stats = streamStats
-        if (stats == null) {
-            outFps = 60
-        } else if (stats.srcFps < 50.0) {
-            outFps = 30
-        } else if (!stats.gridClean) {
-            outFps = 60
+        val declaredFps = if (inputVideoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+            try {
+                inputVideoFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+            } catch (_: Exception) {
+                null
+            }
         } else {
-            val probeResult = runTemporalProbe()
-
-            if (hdrType > 0) {
-                try {
-                    val of = decoder?.outputFormat
-                    if (of != null && of.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                        hdrType = when (of.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
-                            MediaFormat.COLOR_TRANSFER_ST2084 -> 1
-                            MediaFormat.COLOR_TRANSFER_HLG -> 2
-                            else -> 0
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            val codecFactor = FpsAuto.codecFactorFor(inputVideoFormat.getString(MediaFormat.KEY_MIME))
-            outFps = FpsAuto.decide(
-                stats = stats,
-                srcW = codedWidth,
-                srcH = codedHeight,
-                outW = outWidth,
-                outH = outHeight,
-                codecFactor = codecFactor,
-                probe = probeResult
-            )
-            if (outFps == 30 && probeResult.luma >= 0.18) {
-                useDropBlend = true
-                blendTauX = maxOf(0.01f, 1.5f * probeResult.sadMedian)
-                blendTauY = maxOf(0.03f, 4.0f * probeResult.sadMedian)
-            }
+            null
         }
 
-        if (outFps == 30 && stats != null && stats.srcFps >= 50.0 && stats.gridClean) {
-            frameGrid2to1 = FrameGrid2to1(stats.firstPtsUs, stats.stepUs)
-        }
+        // Preserve the measured source cadence; do not let a short luma/motion
+        // probe decide to discard half of a clean 60fps stream.
+        outFps = SourceFpsPolicy.outputFps(stats?.srcFps, declaredFps)
+        useDropBlend = false
+        frameGrid2to1 = null
 
-        bitRate = if (outFps == 60) 9_500_000 else 7_500_000
+        bitRate = if (outFps >= 50) 9_500_000 else 7_500_000
     }
 
     private fun runTemporalProbe(): TemporalProbe.Result {
