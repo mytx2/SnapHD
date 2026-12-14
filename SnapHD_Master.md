@@ -548,3 +548,39 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 **Status**
 - Source edit committed; CI result pending at the time this note was written.
 - Main branch and known-good artifact remain untouched. The timing prototype remains experimental and is not wired into the active video path.
+### 14.11 Visual experiment 01 results and cadence audit — 2026-12-14
+
+**Owner-provided independent visual/telemetry report**
+- Gemini compared video_1 (raw), video_2 (SnapHD with micro-contrast 0.24), and video_3 (Snapchat result). The assistant has not independently viewed these clips.
+- Reported improvement versus the 0.48 build: less wall-plaster mottling and less ringing around the white Arabic bag text; the text remained more legible after Snapchat processing.
+- Reported remaining defects: kitten fur appears waxy/clumped; green leaves look overly bright/plastic; shaded white fur has a warm cream cast.
+- The report attributes the fur issue to the 7-tap RGB Wiener stage and the color defects to vibrancy/hue shaping. These are plausible targets, not yet isolated causal findings.
+- Decision: retain micro-contrast 0.24. Do not change Wiener, vibrancy, hue gain, tone curve, or highlight handling in the cadence-fix experiment.
+
+**FPS root-cause verification from current source**
+- Verified: resolveAdaptiveFps() called runTemporalProbe() for clean sources at/above 50fps, passed its luma/motion statistics to FpsAuto.decide(), and could select 30fps.
+- Verified: when the decision was 30fps for a clean source at/above 50fps, the code instantiated FrameGrid2to1; when the probe luma was at least 0.18 it also enabled hold/blend processing.
+- Important correction to the visual report: runTemporalProbe() does not always inspect the first nine frames. For clips longer than three seconds it first seeks to approximately one-third of the clip duration, then samples up to PROBE_FRAMES (nine) decoded frames. Therefore a claim that the decision was specifically caused by the initial pan is not established by this code path.
+- The probe's luma and motion are heuristic inputs to a bitrate/judder model; they are not reliable evidence that 30fps is perceptually preferable for this source.
+
+**CI and artifact for the 0.24 build**
+- Workflow 115 completed successfully at head 932aa2080f2eff9f7a38a246ca690b72cb0c554d.
+- JVM unit tests, Debug APK build, and artifact upload all succeeded.
+- Artifact ID: 16772846220; artifact name: SnapHD-v3.1; ZIP digest: sha256:8d592b10b8029a804aa31152f5bc5d79a8ba7cba983c26bb996bd38cc7412a12.
+- Extracted APK SHA-256: 1c1a72e147d4280a7382420825fc8bfcca5dcaa8e862831283dff9a897b59b93.
+- This artifact is the 0.24 build with the previous adaptive FPS policy; it is not the cadence-fix build below.
+
+### 14.12 Experiment 02 — preserve measured source cadence — 2026-12-14
+
+**Change**
+- Added pure Kotlin SourceFpsPolicy: use valid measured source FPS first, then declared MediaFormat.KEY_FRAME_RATE, then a conservative 30fps fallback; round fractional nominal rates (29.97→30, 59.94→60) and cap output at 60fps.
+- Replaced the adaptive 30/60 decision in resolveAdaptiveFps() with the source-cadence policy.
+- Disabled the adaptive probe/half-rate frame-grid and hold/blend selection for this path. The normal decoder-frame handler emits a CFR timeline at the selected integer output rate.
+- Bitrate selection remains 9.5Mbps for rates >=50fps and 7.5Mbps below 50fps.
+- Kept micro-contrast at 0.24. No changes to Wiener, vibrancy, hue gain, pyramid, tone curve, highlight handling, temporal SSIM shader, or audio code.
+- Added JVM tests for 23.976/24, 25, 29.97/30, 48, 50, 59.94/60, invalid measurements, declared-rate fallback, and upper-rate clamping.
+
+**Limitations and verification gates**
+- This is nominal integer CFR preservation, not exact rational preservation of 30000/1001 or 60000/1001. The Stage 0 TimeGrid helper is still not wired into the Android EGL/encoder path.
+- CI success will prove JVM policy tests and APK packaging only. Device-side verification must inspect the exported MP4 sample PTS, frame count, duration, and A/V offset; do not infer actual 60fps delivery from KEY_FRAME_RATE alone.
+- Then compare the same 60fps source locally and after Snapchat. Only after cadence is confirmed should the next isolated visual experiment test Wiener luma/chroma separation, followed by vibrancy/green neutralization as a separate experiment.
