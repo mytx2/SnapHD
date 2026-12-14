@@ -584,3 +584,31 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 - This is nominal integer CFR preservation, not exact rational preservation of 30000/1001 or 60000/1001. The Stage 0 TimeGrid helper is still not wired into the Android EGL/encoder path.
 - CI success will prove JVM policy tests and APK packaging only. Device-side verification must inspect the exported MP4 sample PTS, frame count, duration, and A/V offset; do not infer actual 60fps delivery from KEY_FRAME_RATE alone.
 - Then compare the same 60fps source locally and after Snapchat. Only after cadence is confirmed should the next isolated visual experiment test Wiener luma/chroma separation, followed by vibrancy/green neutralization as a separate experiment.
+
+
+### 14.13 Recovery of the pre-lead visual reference — 2026-12-14
+
+**Owner feedback / correction**
+- The owner reports that the best recipient-visible video result was achieved before the assistant took technical leadership, and that subsequent assistant-led processing regressions made the result worse than the unprocessed source.
+- This supersedes the earlier provisional decision in 14.11 to retain micro-contrast 0.24. Do not treat 0.24 as a quality win; the owner has explicitly rejected the result.
+
+**Recovered pre-takeover snapshot**
+- Exact repository commit: `0ed4543e56a75ea4b7c5f073877928f99d4693fe` (2026-12-13 17:51:55 UTC).
+- Created frozen recovery branch: `recovery/pre-takeover-reference`, pointing exactly to that commit.
+- Recovered GitHub Actions run #104: ID `49143132961`, completed successfully.
+- Artifact ID `16687459263`, name `SnapHD-v3.1`, not expired at recovery; artifact ZIP digest `sha256:0d694fed53e19c1f0c8ecbbeccf8dfc474c2cda4cc9720c3ac1c8d2c1f9aba0a`.
+- Extracted APK SHA-256: `838ad8d0fdacd969db51da9175f86893c042a6767386abf12c7d7d34082c32d6`.
+- The artifact was downloaded and verified against the GitHub artifact ZIP digest. CI success confirms build/package only, not runtime quality.
+
+**Video-source provenance**
+- The prior successful run #99 was commit `7ba6251008a74ee84e3af3e7d1b40572c8ec7a56`, run ID `49125796464`, artifact ID `16680882514`.
+- The `VideoOptimizer.kt` blob SHA is identical at commits `7ba6251` and `0ed4543`: `a34ffc769e195b297513ea4e2852377ed9627999`. The final pre-takeover commit `0ed4543` changes `PhotoOptimizer.kt`, not the video source. Therefore the recovered #104 APK contains the same video implementation as the #99 snapshot.
+- Verified active Vivid uniforms in the recovered source: micro-contrast 0.48, vibrancy 0.62, shadow lift 0.18. The adaptive FPS path and its optional half-rate FrameGrid2to1 / hold-blend path are present in this reference.
+- The #99 video-source changes include the JND/noise-floor threshold adjustment and completion of the hold-frame/pre-SDR blend path. Preserve this exact code for the baseline; do not cherry-pick isolated parts until the output is tested.
+
+**Decision / next experiment**
+- Treat `0ed4543` + artifact `16687459263` as the frozen pre-takeover reference candidate, not yet as a proven universal optimum.
+- Do not overwrite this branch or artifact. Keep all future experiments on separate branches.
+- The next device-side comparison must use the same original clip, same Vivid preset, same Snapchat upload route, and recipient-saved result. Compare raw source, recovered #104 APK output, and current experimental APK output.
+- No more color/Wiener/shader edits until the recovered reference has been checked against the owner's remembered best result. The FPS correction remains a separate hypothesis and must not be mixed into the visual baseline comparison.
+- Main and the frozen recovery branch remain untouched by subsequent experimental changes.
