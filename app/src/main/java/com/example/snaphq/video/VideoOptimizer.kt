@@ -909,7 +909,10 @@ void main() {
 
     float dPerc = abs(d) / max(2.0 * yC, 0.05);
     float w = deadZoneWeight(dPerc, T, flatK);
-    float g = mix(-P3_CORE, uGain * rdoMask * phi, w);
+    float detailFloor = smoothstep(0.003, 0.012, abs(d));
+    float edgeStop = 1.0 - smoothstep(0.10, 0.20, sigma);
+    float detailGate = detailFloor * edgeStop;
+    float g = mix(-P3_CORE, uGain * rdoMask * phi * detailGate, w);
 
     vec3 base = expandPolyphase(uCoarseTex, coord);
     vec3 recon = base + lap.rgb;
@@ -1047,9 +1050,11 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
     float mcGain = (microGain + K_SHADOW_MC * win) * edgeGuard;
     float g = mix(-P4_CORE, mcGain, w);
 
-    float fine      = L - lumaFine;
-    fine            = fine / (1.0 + abs(fine) / 0.04);
-    float fineGain  = uGain0 * midMask * w * edgeGuard;
+    float fine = L - lumaFine;
+    fine = fine / (1.0 + abs(fine) / 0.04);
+    float fineFloor = smoothstep(0.003, 0.012, abs(fine));
+    float fineEdgeStop = 1.0 - smoothstep(0.10, 0.18, sigma);
+    float fineGain = uGain0 * midMask * w * edgeGuard * fineFloor * fineEdgeStop;
 
     float sCurve    = K_SCURVE * L * (1.0 - L) * (L - K_PIVOT);
     float lift      = uShadowLift * win * smoothstep(0.02, 0.07, L);
@@ -2960,7 +2965,7 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G1"))
         GLES20.glUniform1i(recG1Loc, 3)
-        GLES20.glUniform1f(recGainLoc, 0.26f)
+        GLES20.glUniform1f(recGainLoc, 0.0f)
         GLES20.glUniform1f(recSigmaLoc, 0.12f)
         GLES20.glUniform1f(recSaoLamLoc, 0.0f)
         GLES20.glUniform1f(recSaoTauLoc, 0.035f)
@@ -2974,7 +2979,7 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R2"))
-        GLES20.glUniform1f(recGainLoc, 0.06f)
+        GLES20.glUniform1f(recGainLoc, 0.03f)
         GLES20.glUniform1f(recSigmaLoc, 0.08f)
         GLES20.glUniform1f(recSaoLamLoc, 0.024f)
         GLES20.glUniform1f(recClipLoc, 0.055f)
@@ -2989,7 +2994,7 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R1"))
         GLES20.glUniform1i(cgR1Loc, 1)
-        GLES20.glUniform1f(cgGain0Loc, 0.09f)
+        GLES20.glUniform1f(cgGain0Loc, 0.045f)
         GLES20.glUniform1f(cgSigma0Loc, 0.14f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
         GLES20.glUniform1f(cgMicroLoc, 0.24f)
