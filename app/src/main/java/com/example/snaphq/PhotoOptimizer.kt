@@ -829,6 +829,48 @@ private class PhotoGlSession(
         wienerProg = createProgram(VERTEX_SHADER, OKLAB_WIENER_SHADER)
         gaussProg = createProgram(VERTEX_SHADER, GAUSS_REDUCE_2D_SHADER)
         finalGradeProg = createProgram(VERTEX_SHADER, FINAL_GRADE_SHADER)
+        validateUniformTypes(lanczosProg, mapOf(
+            "uSrc" to GLES20.GL_SAMPLER_2D, "uAxis" to GLES20.GL_INT,
+            "uSrcLen" to GLES20.GL_INT, "uRatio" to GLES20.GL_FLOAT
+        ))
+        validateUniformTypes(colorConvProg, mapOf(
+            "uSrc" to GLES20.GL_SAMPLER_2D, "uIsP3" to GLES20.GL_INT,
+            "uToOkLab" to GLES20.GL_INT
+        ))
+        validateUniformTypes(wienerProg, mapOf(
+            "uSrc" to GLES20.GL_SAMPLER_2D, "uSigmaL" to GLES20.GL_FLOAT,
+            "uSigmaC" to GLES20.GL_FLOAT, "uMixL" to GLES20.GL_FLOAT,
+            "uMixC" to GLES20.GL_FLOAT
+        ))
+        validateUniformTypes(gaussProg, mapOf("uSrc" to GLES20.GL_SAMPLER_2D))
+        validateUniformTypes(finalGradeProg, mapOf(
+            "uG0" to GLES20.GL_SAMPLER_2D, "uG1" to GLES20.GL_SAMPLER_2D,
+            "uG2" to GLES20.GL_SAMPLER_2D, "uG3" to GLES20.GL_SAMPLER_2D,
+            "uVivid" to GLES20.GL_INT, "uLAvg" to GLES20.GL_FLOAT,
+            "uL05" to GLES20.GL_FLOAT, "uL95" to GLES20.GL_FLOAT,
+            "uIso" to GLES20.GL_FLOAT
+        ))
+    }
+
+    private fun validateUniformTypes(program: Int, expected: Map<String, Int>) {
+        val count = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_ACTIVE_UNIFORMS, count, 0)
+        val active = HashMap<String, Int>()
+        for (index in 0 until count[0]) {
+            val length = IntArray(1)
+            val size = IntArray(1)
+            val type = IntArray(1)
+            val name = GLES20.glGetActiveUniform(program, index, 256, length, 0, size, 0, type, 0)
+            active[name.removeSuffix("[0]")] = type[0]
+        }
+        for ((name, expectedType) in expected) {
+            val location = GLES20.glGetUniformLocation(program, name)
+            check(location >= 0) { "Required GLSL uniform missing or optimized out: $name" }
+            val actualType = active[name]
+            check(actualType == expectedType) {
+                "GLSL uniform type mismatch for $name: expected 0x${Integer.toHexString(expectedType)}, got ${actualType?.let { "0x" + Integer.toHexString(it) } ?: "missing"}"
+            }
+        }
     }
 
     private fun createProgram(vsSrc: String, fsSrc: String): Int {
