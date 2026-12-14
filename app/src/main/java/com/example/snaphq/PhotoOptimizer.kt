@@ -634,7 +634,7 @@ private class PhotoGlSession(
      * and hardware bitmap configurations.
      */
     private fun uploadBitmapToRgba8Texture(textureId: Int, src: Bitmap) {
-        val safeBmp = if (src.config == Bitmap.Config.ARGB_8888 && !src.config.equals(Bitmap.Config.HARDWARE)) {
+        val safeBmp = if (src.config == Bitmap.Config.ARGB_8888) {
             src
         } else {
             val copied = try {
