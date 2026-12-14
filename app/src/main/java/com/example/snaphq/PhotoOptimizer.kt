@@ -606,6 +606,9 @@ private class PhotoGlSession(
     private data class FboSlot(val tex: Int, val fbo: Int)
 
     private fun allocFbo(slot: Int, w: Int, h: Int, halfFloat: Boolean): FboSlot {
+        validateGlDimensions(w, h, "FBO texture allocation")
+        require(slot in textures.indices) { "Invalid FBO slot: $slot" }
+        checkGlError("before FBO allocation")
         val tArr = IntArray(1)
         val fArr = IntArray(1)
         GLES30.glGenTextures(1, tArr, 0)
@@ -718,8 +721,9 @@ private class PhotoGlSession(
     ) {
         validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        checkGlError("bind render FBO")
         GLES30.glViewport(0, 0, w, h)
-        checkGlError("FBO bind and viewport ${w}x${h}")
+        checkGlError("glViewport")
         GLES20.glUseProgram(lanczosProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -740,8 +744,9 @@ private class PhotoGlSession(
     ) {
         validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        checkGlError("bind render FBO")
         GLES30.glViewport(0, 0, w, h)
-        checkGlError("FBO bind and viewport ${w}x${h}")
+        checkGlError("glViewport")
         GLES20.glUseProgram(colorConvProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -768,8 +773,9 @@ private class PhotoGlSession(
 
         validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        checkGlError("bind render FBO")
         GLES30.glViewport(0, 0, w, h)
-        checkGlError("FBO bind and viewport ${w}x${h}")
+        checkGlError("glViewport")
         GLES20.glUseProgram(wienerProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -784,8 +790,9 @@ private class PhotoGlSession(
     private fun runGaussReduce2D(srcTex: Int, dstFbo: Int, w: Int, h: Int) {
         validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        checkGlError("bind render FBO")
         GLES30.glViewport(0, 0, w, h)
-        checkGlError("FBO bind and viewport ${w}x${h}")
+        checkGlError("glViewport")
         GLES20.glUseProgram(gaussProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -803,8 +810,9 @@ private class PhotoGlSession(
     ) {
         validateGlDimensions(dstW, dstH, "final render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        checkGlError("bind final output FBO")
         GLES30.glViewport(0, 0, dstW, dstH)
-        checkGlError("final FBO bind and viewport ${dstW}x${dstH}")
+        checkGlError("final glViewport")
         GLES20.glUseProgram(finalGradeProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g0Tex)
@@ -888,18 +896,35 @@ private class PhotoGlSession(
     }
 
     private fun drawQuad(program: Int) {
+        checkGlError("before shader draw pass")
         val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
         val texLoc = GLES20.glGetAttribLocation(program, "aTextureCoord")
+        val maxAttribs = IntArray(1)
+        GLES20.glGetIntegerv(GLES20.GL_MAX_VERTEX_ATTRIBS, maxAttribs, 0)
+        checkGlError("query vertex attribute limit")
+        check(posLoc >= 0 && posLoc < maxAttribs[0]) { "Invalid aPosition attribute location: $posLoc" }
+        check(texLoc >= 0 && texLoc < maxAttribs[0]) { "Invalid aTextureCoord attribute location: $texLoc" }
+        val positionSize = 2
+        val textureCoordSize = 2
+        val strideBytes = 8
+        check(positionSize in 1..4 && textureCoordSize in 1..4 && strideBytes >= 0) { "Invalid vertex attribute layout" }
         quadVerts.position(0)
         quadTex.position(0)
         GLES20.glEnableVertexAttribArray(posLoc)
-        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 8, quadVerts)
+        checkGlError("enable aPosition attribute")
+        GLES20.glVertexAttribPointer(posLoc, positionSize, GLES20.GL_FLOAT, false, strideBytes, quadVerts)
+        checkGlError("set aPosition pointer")
         GLES20.glEnableVertexAttribArray(texLoc)
-        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 8, quadTex)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        checkGlError("enable aTextureCoord attribute")
+        GLES20.glVertexAttribPointer(texLoc, textureCoordSize, GLES20.GL_FLOAT, false, strideBytes, quadTex)
+        checkGlError("set aTextureCoord pointer")
+        val drawCount = 4
+        check(drawCount > 0) { "Invalid draw vertex count: $drawCount" }
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, drawCount)
+        checkGlError("glDrawArrays GL_TRIANGLE_STRIP count=$drawCount")
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(texLoc)
-        checkGlError("shader draw pass")
+        checkGlError("disable vertex attributes")
     }
 
     private fun queryGlLimits() {
