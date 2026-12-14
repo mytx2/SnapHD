@@ -2995,7 +2995,7 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgGain0Loc, 0.09f)
         GLES20.glUniform1f(cgSigma0Loc, 0.14f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, 0.48f)
+        GLES20.glUniform1f(cgMicroLoc, 0.24f)
         GLES20.glUniform1f(cgVibLoc, 0.62f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
         drawQuad(cgPosLoc, cgTexLoc)
