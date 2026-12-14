@@ -1089,7 +1089,6 @@ float yellowKeep(float L, float h) {
 float hueGain(float h) {
     return 1.0
         + 0.16 * hueBump(h, 258.0, 40.0)
-        + 0.10 * hueBump(h, 145.0, 35.0)
         + 0.06 * hueBump(h, 200.0, 25.0)
         - 0.14 * hueBump(h,  29.0, 18.0)
         - 0.12 * hueBump(h, 335.0, 22.0);
@@ -2969,8 +2968,8 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgGain0Loc, 0.09f)
         GLES20.glUniform1f(cgSigma0Loc, 0.14f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, 0.48f)
-        GLES20.glUniform1f(cgVibLoc, 0.62f)
+        GLES20.glUniform1f(cgMicroLoc, 0.24f)
+        GLES20.glUniform1f(cgVibLoc, 0.45f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
         drawQuad(cgPosLoc, cgTexLoc)
 
