@@ -524,3 +524,27 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 2. Expand property/boundary tests, including large duration and all supported rational rates.
 3. Implement a pure-JVM `FrameSelector` only after its phase, tie, VFR-gap, trim-start, and duplicate-PTS policies are explicitly specified.
 4. Add log-only instrumentation to the Android path in a separate commit after pure-JVM behavior is stable.
+
+### 14.10 Visual quality experiment 01 — halve Vivid micro-contrast only — 2026-12-14
+
+**Evidence and adjudication**
+- Independent visual audit (Gemini) compared user-supplied original camera footage, SnapHD Vivid output, and Snapchat result. The assistant has not independently viewed the media; visual findings are attributed to the audit.
+- The strongest actionable finding is over-etched spatial texture in the SnapHD output. The report implicates multi-scale clarity/micro-contrast plus Wiener interaction. The exact causal contribution of each stage is not yet isolated.
+- The report's claim that artificial high-frequency texture consumes Snapchat's bitrate budget is plausible but remains a hypothesis until same-source receiver-side A/B confirms it.
+- Source inspection confirms the active clarity shader computes mcGain from uMicroContrast, midMask, shadow window, and edge guard; the active uniform was 0.48. Other detail terms, pyramid reconstruction gains, Wiener, temporal SSIM, tone curve, and color controls remain unchanged in this experiment.
+
+**Change**
+- On experiment/cfr-timegrid-stage0, changed only the active cgMicroLoc uniform from 0.48f to 0.24f (50% reduction).
+- No changes to hueGain, uVibrancy, Wiener coefficients, pyramid reconstruction, fine-detail gain, tone curve, highlight handling, temporal SSIM, encoder, or timing code.
+- This is a diagnostic bracket, not a claimed final tuning value. It tests whether reducing the micro-contrast term alone improves fine texture and Snapchat's receiver-side result.
+
+**Test protocol**
+1. Build/install this experimental APK; keep the known-good APK unchanged.
+2. Process the exact same original 10.364s clip with the same preset and settings.
+3. Send both baseline and experiment outputs through the same Snapchat Streak path, ideally close together under comparable network/app conditions.
+4. Compare receiver-saved results, especially kitten fur, Arabic bag text, olive leaves, wall plaster, and pan edges. Also compare pre-upload outputs to confirm what changed before Snapchat.
+5. Do not change color or Wiener settings during this test. If texture improves but output looks too soft, bracket 0.32 next; if no meaningful change, revert and isolate another stage.
+
+**Status**
+- Source edit committed; CI result pending at the time this note was written.
+- Main branch and known-good artifact remain untouched. The timing prototype remains experimental and is not wired into the active video path.
