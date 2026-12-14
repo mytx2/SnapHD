@@ -27,3 +27,4 @@ jobs:
         with:
           name: SnapHD-Build-122
           path: app/build/outputs/apk/debug/app-debug.apk
+
