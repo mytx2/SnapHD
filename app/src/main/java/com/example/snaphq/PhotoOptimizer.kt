@@ -51,8 +51,7 @@ object PhotoOptimizer {
 
         val orientation = readExifOrientation(context, sourceUri)
         val outBitmap = if (
-            bounds.first.toLong() * bounds.second.toLong() > TILE_THRESHOLD_PIXELS ||
-            maxOf(bounds.first, bounds.second) > 1792
+            bounds.first.toLong() * bounds.second.toLong() > TILE_THRESHOLD_PIXELS
         ) {
             processTiledSource(context, sourceUri, bounds.first, bounds.second, orientation, iso, scene, preset, onProgress)
         } else {
@@ -173,36 +172,24 @@ object PhotoOptimizer {
     ): Bitmap {
         val rawWidth = width and -2
         val rawHeight = height and -2
-        val swapsAxes = orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
-            orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-            orientation == ExifInterface.ORIENTATION_TRANSVERSE ||
-            orientation == ExifInterface.ORIENTATION_ROTATE_270
-        val outputWidth = if (swapsAxes) rawHeight else rawWidth
-        val outputHeight = if (swapsAxes) rawWidth else rawHeight
-        val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
+        require(rawWidth >= 2 && rawHeight >= 2) { "أبعاد الصورة غير صالحة" }
+        // Keep the four 50MP tiles in raw sensor coordinates. EXIF is applied
+        // exactly once, after every tile core has been assembled.
+        val output = Bitmap.createBitmap(rawWidth, rawHeight, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(output)
         val stream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("تعذر فتح الصورة للمعالجة المجزأة")
         val decoder = try { BitmapRegionDecoder.newInstance(stream, false) } finally { stream.close() }
             ?: throw IllegalStateException("صيغة الصورة لا تدعم فك المناطق")
         try {
-            val coreW = (rawWidth + 1) / 2
-            val coreH = (rawHeight + 1) / 2
-            // Keep each decoded region (including its apron) below GLES 3.0's
-            // minimum guaranteed 2048px texture and viewport dimensions.
-            val maxCoreSide = 1792
-            val cores = ArrayList<android.graphics.Rect>()
-            var coreTop = 0
-            while (coreTop < rawHeight) {
-                val coreBottom = minOf(coreTop + maxCoreSide, rawHeight)
-                var coreLeft = 0
-                while (coreLeft < rawWidth) {
-                    val coreRight = minOf(coreLeft + maxCoreSide, rawWidth)
-                    cores.add(android.graphics.Rect(coreLeft, coreTop, coreRight, coreBottom))
-                    coreLeft = coreRight
-                }
-                coreTop = coreBottom
-            }
+            val midX = (rawWidth / 2) and -2
+            val midY = (rawHeight / 2) and -2
+            val cores = listOf(
+                android.graphics.Rect(0, 0, midX, midY),
+                android.graphics.Rect(midX, 0, rawWidth, midY),
+                android.graphics.Rect(0, midY, midX, rawHeight),
+                android.graphics.Rect(midX, midY, rawWidth, rawHeight)
+            )
             cores.forEachIndexed { index, core ->
                 val left = (core.left - TILE_APRON).coerceAtLeast(0)
                 val top = (core.top - TILE_APRON).coerceAtLeast(0)
@@ -216,9 +203,6 @@ object PhotoOptimizer {
                 var processed: Bitmap? = null
                 try {
                     val tileP3 = Build.VERSION.SDK_INT >= 26 && tile.colorSpace?.isWideGamut == true
-                    require(tile.width <= 2048 && tile.height <= 2048) {
-                        "Decoded tile exceeds GLES minimum texture limit: ${tile.width}x${tile.height}"
-                    }
                     processed = PhotoGlSession(
                         srcBitmap = tile,
                         isP3 = tileP3,
@@ -229,11 +213,9 @@ object PhotoOptimizer {
                         preset = preset,
                         onProgress = { onProgress(18 + index * 17 + it.coerceIn(0, 10)) }
                     ).execute()
-                    val tileToOutput = tileOrientationMatrix(left, top, width, height, orientation)
-                    val destCore = orientRect(core, width, height, orientation)
                     val save = canvas.save()
-                    canvas.clipRect(destCore)
-                    canvas.drawBitmap(processed, tileToOutput, null)
+                    canvas.clipRect(core)
+                    canvas.drawBitmap(processed, left.toFloat(), top.toFloat(), null)
                     canvas.restoreToCount(save)
                 } finally {
                     if (processed != null && !processed.isRecycled) processed.recycle()
@@ -246,45 +228,15 @@ object PhotoOptimizer {
         } finally {
             decoder.recycle()
         }
-        return output
-    }
 
-    private fun orientRect(
-        r: android.graphics.Rect, width: Int, height: Int, orientation: Int
-    ): android.graphics.Rect = when (orientation) {
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL ->
-            android.graphics.Rect(width-r.right, r.top, width-r.left, r.bottom)
-        ExifInterface.ORIENTATION_ROTATE_180 ->
-            android.graphics.Rect(width-r.right, height-r.bottom, width-r.left, height-r.top)
-        ExifInterface.ORIENTATION_FLIP_VERTICAL ->
-            android.graphics.Rect(r.left, height-r.bottom, r.right, height-r.top)
-        ExifInterface.ORIENTATION_TRANSPOSE ->
-            android.graphics.Rect(r.top, r.left, r.bottom, r.right)
-        ExifInterface.ORIENTATION_ROTATE_90 ->
-            android.graphics.Rect(height-r.bottom, r.left, height-r.top, r.right)
-        ExifInterface.ORIENTATION_TRANSVERSE ->
-            android.graphics.Rect(height-r.bottom, width-r.right, height-r.top, width-r.left)
-        ExifInterface.ORIENTATION_ROTATE_270 ->
-            android.graphics.Rect(r.top, width-r.right, r.bottom, width-r.left)
-        else -> android.graphics.Rect(r)
-    }
-
-    private fun tileOrientationMatrix(
-        left: Int, top: Int, width: Int, height: Int, orientation: Int
-    ): Matrix {
-        val m = Matrix()
-        val a = when (orientation) {
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL,
-            ExifInterface.ORIENTATION_ROTATE_180 -> floatArrayOf(-1f, 0f, (width-left).toFloat(), 0f, if (orientation == ExifInterface.ORIENTATION_ROTATE_180) -1f else 1f, if (orientation == ExifInterface.ORIENTATION_ROTATE_180) (height-top).toFloat() else top.toFloat(), 0f, 0f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> floatArrayOf(1f, 0f, left.toFloat(), 0f, -1f, (height-top).toFloat(), 0f, 0f, 1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> floatArrayOf(0f, 1f, top.toFloat(), 1f, 0f, left.toFloat(), 0f, 0f, 1f)
-            ExifInterface.ORIENTATION_ROTATE_90 -> floatArrayOf(0f, -1f, (height-top).toFloat(), 1f, 0f, left.toFloat(), 0f, 0f, 1f)
-            ExifInterface.ORIENTATION_TRANSVERSE -> floatArrayOf(0f, -1f, (height-top).toFloat(), -1f, 0f, (width-left).toFloat(), 0f, 0f, 1f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> floatArrayOf(0f, 1f, top.toFloat(), -1f, 0f, (width-left).toFloat(), 0f, 0f, 1f)
-            else -> floatArrayOf(1f, 0f, left.toFloat(), 0f, 1f, top.toFloat(), 0f, 0f, 1f)
+        val oriented = try {
+            applyExifOrientation(output, orientation)
+        } catch (t: Throwable) {
+            if (!output.isRecycled) output.recycle()
+            throw t
         }
-        m.setValues(a)
-        return m
+        if (oriented !== output && !output.isRecycled) output.recycle()
+        return oriented
     }
 
     private fun safelyHasGainMap(bitmap: Bitmap): Boolean {
@@ -378,7 +330,7 @@ object PhotoOptimizer {
             }
             else -> return src
         }
-        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, false)
     }
 
     private fun evenDim(v: Int): Int = (v and -2).coerceAtLeast(2)
@@ -841,6 +793,70 @@ private class PhotoGlSession(
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         }
+    }
+
+    private fun readBackBitmap(fbo: Int, w: Int, h: Int): Bitmap {
+        validateGlDimensions(w, h, "readback")
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            "Output framebuffer incomplete: 0x${Integer.toHexString(status)}"
+        }
+        checkGlError("output FBO bind and completeness check")
+
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
+        checkGlError("readback pack state")
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val capacityLong = w.toLong() * 128L * 4L
+        require(capacityLong in 1..Int.MAX_VALUE.toLong()) { "Readback chunk exceeds buffer limit" }
+        val chunkBuffer = ByteBuffer.allocateDirect(capacityLong.toInt()).order(ByteOrder.nativeOrder())
+        var row = 0
+        try {
+            while (row < h) {
+                val chunkHeight = minOf(128, h - row)
+                if (w <= 0 || chunkHeight <= 0) break
+                val glY = h - row - chunkHeight
+                require(glY >= 0) {
+                    "Invalid glY=$glY (height=$h, row=$row, chunkHeight=$chunkHeight)"
+                }
+                require(row >= 0 && row + chunkHeight <= h) {
+                    "Invalid readback chunk (height=$h, row=$row, chunkHeight=$chunkHeight)"
+                }
+                chunkBuffer.clear()
+                chunkBuffer.limit(w * chunkHeight * 4)
+                GLES30.glReadPixels(0, glY, w, chunkHeight, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, chunkBuffer)
+                val glError = GLES30.glGetError()
+                check(glError == GLES30.GL_NO_ERROR) {
+                    "glReadPixels failed: 0x${Integer.toHexString(glError)} at row $row (glY=$glY)"
+                }
+                chunkBuffer.position(0)
+                val stripe = Bitmap.createBitmap(w, chunkHeight, Bitmap.Config.ARGB_8888)
+                try {
+                    stripe.copyPixelsFromBuffer(chunkBuffer)
+                    // glReadPixels returns each chunk bottom-to-top. Flip the
+                    // chunk into top-to-bottom raw bitmap coordinates before
+                    // stitching it; no EXIF coordinates are involved here.
+                    val flipChunk = Matrix().apply {
+                        setScale(1f, -1f)
+                        postTranslate(0f, (row * 2 + chunkHeight).toFloat())
+                    }
+                    canvas.drawBitmap(stripe, flipChunk, null)
+                } finally {
+                    stripe.recycle()
+                }
+                row += chunkHeight
+            }
+        } catch (t: Throwable) {
+            out.recycle()
+            throw t
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        }
+        return out
     }
 
     private fun readBackBitmap(fbo: Int, w: Int, h: Int): Bitmap {
