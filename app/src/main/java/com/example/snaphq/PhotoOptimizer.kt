@@ -731,6 +731,7 @@ private class PhotoGlSession(
         setUniform1i(lanczosProg, "uAxis", axis)
         setUniform1i(lanczosProg, "uSrcLen", srcLen)
         setUniform1f(lanczosProg, "uRatio", ratio)
+        checkGlError("Lanczos uniform binding")
         drawQuad(lanczosProg)
     }
 
@@ -753,6 +754,7 @@ private class PhotoGlSession(
         setUniform1i(colorConvProg, "uSrc", 0)
         setUniform1i(colorConvProg, "uIsP3", isP3)
         setUniform1i(colorConvProg, "uToOkLab", toOkLab)
+        checkGlError("color conversion uniform binding")
         drawQuad(colorConvProg)
     }
 
@@ -784,6 +786,7 @@ private class PhotoGlSession(
         setUniform1f(wienerProg, "uSigmaC", sigmaC)
         setUniform1f(wienerProg, "uMixL", mixL)
         setUniform1f(wienerProg, "uMixC", mixC)
+        checkGlError("Wiener uniform binding")
         drawQuad(wienerProg)
     }
 
@@ -797,6 +800,7 @@ private class PhotoGlSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
         setUniform1i(gaussProg, "uSrc", 0)
+        checkGlError("Gaussian uniform binding")
         drawQuad(gaussProg)
     }
 
@@ -831,6 +835,7 @@ private class PhotoGlSession(
         setUniform1f(finalGradeProg, "uL05", scene.l05)
         setUniform1f(finalGradeProg, "uL95", scene.l95)
         setUniform1f(finalGradeProg, "uIso", scene.iso.toFloat())
+        checkGlError("final grade uniform binding")
         drawQuad(finalGradeProg)
         for (i in 3 downTo 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
