@@ -490,3 +490,37 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 - Add deterministic synthetic timestamp tests for monotonicity, exact duration, output frame count, duplicate/drop decisions, and audio offset before device-side tests.
 - Runtime validation should extract encoded MP4 sample PTS and compare cadence, duration, frame count, and A/V offset. Then run same-file Snapchat A/B and inspect the receiver-side saved media.
 - No source code was changed in this audit; the last known-good code/APK baseline remains untouched.
+
+
+### 14.9 Stage 0 implementation — rational CFR grid prototype — 2026-12-14
+
+**Branch and baseline**
+- Created isolated branch `experiment/cfr-timegrid-stage0` from verified main HEAD `4aa38f48f92dfc0400ede90ff9535837ba64a82a`.
+- Main remains unchanged. This branch is experimental and does not replace the known-good APK or legacy pipeline.
+- Stage 0 scope is deliberately limited to pure timing arithmetic and JVM tests. No decoder, EGL, encoder, audio, muxer, or Snapchat behavior is changed.
+
+**New implementation**
+- Added `app/src/main/java/com/example/snaphq/video/timing/TimeGrid.kt`.
+- `TimeGrid` represents fps as integer numerator/denominator and computes each frame PTS independently using exact BigInteger arithmetic and round-half-up to integer microseconds.
+- EGL conversion helper uses checked Long multiplication (`relativePtsUs * 1000L`) and rejects overflow; no Int nanosecond intermediate.
+- `frameCountBefore(durationUs)` counts the actual rounded grid points satisfying `D(k) < durationUs` by binary search. It does not substitute the continuous-time ceil formula. This resolves the 30000/1001fps, 33367us endpoint counterexample.
+- The class intentionally does not implement frame selection or Android timestamp handling yet.
+
+**Tests and CI**
+- Added `app/src/test/java/com/example/snaphq/video/timing/TimeGridTest.kt`.
+- Tests cover 24, 25, 30000/1001, 30, 48, 50, 60000/1001, 60, and 120fps; floor/ceil interval distribution; long-run non-accumulating calculation; strict rounded endpoints; EGL Long nanosecond conversion; overflow and invalid input.
+- Added JUnit 4.13.2 as a test-only dependency.
+- Updated GitHub Actions to run `gradle testDebugUnitTest --no-daemon` before `assembleDebug`, and enabled the experiment branch trigger.
+- CI result must be checked before calling the implementation verified. GitHub CI success proves JVM tests and APK build only, not Android runtime correctness.
+
+**Important design corrections**
+- The exact integer grid, not the continuous ceil estimate, is authoritative for frame count.
+- Claude's T/2 early-selection tolerance remains an unaccepted experiment. It is not implemented.
+- No fixed output rate, source-rate preservation policy, source-frame selector, PTS FIFO, or runtime fallback has been implemented.
+- Existing `VideoOptimizer.kt` and the known-good main branch remain untouched.
+
+**Next gate**
+1. Verify the Stage 0 workflow and inspect test reports.
+2. Expand property/boundary tests, including large duration and all supported rational rates.
+3. Implement a pure-JVM `FrameSelector` only after its phase, tie, VFR-gap, trim-start, and duplicate-PTS policies are explicitly specified.
+4. Add log-only instrumentation to the Android path in a separate commit after pure-JVM behavior is stable.
