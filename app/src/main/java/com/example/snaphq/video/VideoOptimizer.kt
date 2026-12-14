@@ -670,38 +670,57 @@ const float W_C1 =  0.2579904;
 const float W_C2 = -0.1414271;
 const float W_C3 = -0.0660076;
 const float W_ROOM_SOFT = 0.005;
+const float WIENER_LUMA_STRENGTH = 0.32;
 
-vec3 limitDeltaWiener(vec3 delta, vec3 base) {
-    vec3 room = mix(base, vec3(1.0) - base, greaterThanEqual(delta, vec3(0.0)));
+vec3 rgbToYuv709(vec3 rgb) {
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    return vec3(y, (rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+}
+
+vec3 yuv709ToRgb(vec3 yuv) {
+    float r = yuv.x + 1.5748 * yuv.z;
+    float b = yuv.x + 1.8556 * yuv.y;
+    float g = (yuv.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+    return vec3(r, g, b);
+}
+
+float limitLumaDelta(float delta, float base) {
+    vec3 room = mix(vec3(base), vec3(1.0 - base), greaterThanEqual(vec3(delta), vec3(0.0)));
     room = max(room, vec3(0.0)) + W_ROOM_SOFT;
-    vec3 safe = max(room, vec3(1.0e-5));
-    return sign(delta) * room * (1.0 - exp(-abs(delta) / safe));
+    float safeRoom = max(room.x, 1.0e-5);
+    return sign(delta) * safeRoom * (1.0 - exp(-abs(delta) / safeRoom));
 }
 
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     ivec2 maxCoord = textureSize(uSrcTex, 0) - 1;
 
-    vec4 c0  = texelFetch(uSrcTex, clamp(coord,             ivec2(0), maxCoord), 0);
-    vec3 cm1 = texelFetch(uSrcTex, clamp(coord -     uAxis, ivec2(0), maxCoord), 0).rgb;
-    vec3 cp1 = texelFetch(uSrcTex, clamp(coord +     uAxis, ivec2(0), maxCoord), 0).rgb;
-    vec3 cm2 = texelFetch(uSrcTex, clamp(coord - 2 * uAxis, ivec2(0), maxCoord), 0).rgb;
-    vec3 cp2 = texelFetch(uSrcTex, clamp(coord + 2 * uAxis, ivec2(0), maxCoord), 0).rgb;
-    vec3 cm3 = texelFetch(uSrcTex, clamp(coord - 3 * uAxis, ivec2(0), maxCoord), 0).rgb;
-    vec3 cp3 = texelFetch(uSrcTex, clamp(coord + 3 * uAxis, ivec2(0), maxCoord), 0).rgb;
+    vec4 c0 = texelFetch(uSrcTex, clamp(coord, ivec2(0), maxCoord), 0);
+    vec3 cm1 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - uAxis, maxCoord * 0, maxCoord), 0).rgb);
+    vec3 cp1 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + uAxis, maxCoord * 0, maxCoord), 0).rgb);
+    vec3 cm2 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - 2 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
+    vec3 cp2 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + 2 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
+    vec3 cm3 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - 3 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
+    vec3 cp3 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + 3 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
 
-    vec3 filtered = W_C0 * c0.rgb
+    vec3 center = rgbToYuv709(c0.rgb);
+    vec3 filtered = W_C0 * center
                   + W_C1 * (cm1 + cp1)
                   + W_C2 * (cm2 + cp2)
                   + W_C3 * (cm3 + cp3);
 
+    float lumaBase = center.x;
     if (uUseLimit > 0) {
         ivec2 maxOrig = textureSize(uOrigTex, 0) - 1;
-        vec3 orig = clamp(texelFetch(uOrigTex, clamp(coord, ivec2(0), maxOrig), 0).rgb, 0.0, 1.0);
-        filtered = clamp(orig + limitDeltaWiener(filtered - orig, orig), 0.0, 1.0);
+        vec3 origRgb = clamp(texelFetch(uOrigTex, clamp(coord, ivec2(0), maxOrig), 0).rgb, 0.0, 1.0);
+        float origY = rgbToYuv709(origRgb).x;
+        float lumaDelta = limitLumaDelta(filtered.x - origY, origY);
+        filtered.x = origY + WIENER_LUMA_STRENGTH * lumaDelta;
+    } else {
+        filtered.x = mix(lumaBase, filtered.x, WIENER_LUMA_STRENGTH);
     }
 
-    fragColor = vec4(filtered, c0.a);
+    fragColor = vec4(clamp(yuv709ToRgb(filtered), 0.0, 1.0), c0.a);
 }
 """.trimIndent()
 
@@ -1020,9 +1039,13 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
     float detail    = detailRaw / (1.0 + abs(detailRaw) / K_DETAIL_KNEE);
     float w         = deadZoneWeight(abs(detailRaw), T, flatK);
 
-    float midMask   = 4.0 * L * (1.0 - L);
-    float mcGain    = (uMicroContrast * midMask + K_SHADOW_MC * win) * edgeGuard;
-    float g         = mix(-P4_CORE, mcGain, w);
+    float midMask = 4.0 * L * (1.0 - L);
+    float localDetailEnergy = abs(detailRaw);
+    float microFloor = smoothstep(0.015, 0.045, localDetailEnergy);
+    float edgeStop = 1.0 - smoothstep(0.10, 0.18, sigma);
+    float microGain = uMicroContrast * midMask * microFloor * edgeStop;
+    float mcGain = (microGain + K_SHADOW_MC * win) * edgeGuard;
+    float g = mix(-P4_CORE, mcGain, w);
 
     float fine      = L - lumaFine;
     fine            = fine / (1.0 + abs(fine) / 0.04);
@@ -1089,7 +1112,6 @@ float yellowKeep(float L, float h) {
 float hueGain(float h) {
     return 1.0
         + 0.16 * hueBump(h, 258.0, 40.0)
-        + 0.10 * hueBump(h, 145.0, 35.0)
         + 0.06 * hueBump(h, 200.0, 25.0)
         - 0.14 * hueBump(h,  29.0, 18.0)
         - 0.12 * hueBump(h, 335.0, 22.0);
@@ -1171,9 +1193,10 @@ void main() {
     float skinK  = mix(1.0, 0.35, skin);
     float bleedG = 1.0 - 0.70 * smoothstep(0.03, 0.10, chromaEdge);
     float lMask  = smoothstep(0.10, 0.30, lab.x) * (1.0 - smoothstep(0.85, 0.97, lab.x));
-    float vibM   = 1.0 - smoothstep(0.04, 0.22, C);
+    float vibM = 1.0 - smoothstep(0.04, 0.22, C);
+    float neutralMask = smoothstep(0.015, 0.055, C);
 
-    float k    = uVibrancy * mix(0.30, 1.0, vibM) * lMask * skinK * yk * bleedG * hueGain(h);
+    float k = uVibrancy * mix(0.30, 1.0, vibM) * lMask * skinK * yk * bleedG * hueGain(h) * neutralMask;
     float capD = K_MAX_DC * hueCap(h) * mix(1.0, 0.45, skin);
     float dC   = C * max(k, -0.5);
     dC = capD * (1.0 - exp(-max(dC, 0.0) / capD));
@@ -2969,8 +2992,8 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgGain0Loc, 0.09f)
         GLES20.glUniform1f(cgSigma0Loc, 0.14f)
         GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, 0.48f)
-        GLES20.glUniform1f(cgVibLoc, 0.62f)
+        GLES20.glUniform1f(cgMicroLoc, 0.24f)
+        GLES20.glUniform1f(cgVibLoc, 0.42f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
         drawQuad(cgPosLoc, cgTexLoc)
 
