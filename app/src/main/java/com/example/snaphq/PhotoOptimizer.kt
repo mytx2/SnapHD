@@ -632,8 +632,8 @@ private class PhotoGlSession(
 
     /**
      * Uploads any Android bitmap format through a known software ARGB_8888 pixel buffer.
-     * This intentionally avoids GLUtils, whose native bitmap-format bridge rejects some
-     * HDR, alpha-only, and hardware bitmap configurations.
+     * This avoids Android's bitmap-to-GL bridge, which rejects some HDR, alpha-only,
+     * and hardware bitmap configurations.
      */
     private fun uploadBitmapToRgba8Texture(textureId: Int, src: Bitmap) {
         val safeBmp = if (src.config == Bitmap.Config.ARGB_8888 && !src.config.equals(Bitmap.Config.HARDWARE)) {
