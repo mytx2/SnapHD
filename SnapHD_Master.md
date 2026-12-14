@@ -653,7 +653,7 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 - Branch: `experiment/color-neutralization-stage1`
 - Code commit: `bddbc7631ca7c7f5c057059cc276226b60fdf092`
 - Changed file: `app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt`
-- CI status: not yet verified at the time of this entry.
+- Added branch-scoped GitHub Actions workflow `.github/workflows/snapHD-experiment.yml` for APK build and artifact upload; awaiting its first run.
 
 **Evaluation gate**
 - Compare against Build #121 using the exact same source clip, Vivid preset, export route, Snapchat route, and recipient-saved output.
