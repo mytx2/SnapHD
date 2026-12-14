@@ -26,7 +26,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -103,7 +102,6 @@ object PhotoOptimizer {
     } catch (_: Exception) { ExifInterface.ORIENTATION_NORMAL }
 
     /**
-     * GLUtils.texImage2D only accepts the bitmap formats supported by the Android GL bridge.
      * Normalize all decoder outputs before they can reach the upload path.
      */
     private fun ensureArgb8888(bmp: Bitmap): Bitmap {
