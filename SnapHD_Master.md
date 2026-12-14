@@ -244,3 +244,63 @@ Use these labels consistently in future entries:
 - **[UNKNOWN]** insufficient evidence.
 
 **This v0.1 document is an initial continuity baseline, not a claim that the full project history or code audit is complete.**
+
+
+---
+
+## 12. Takeover audit — active video path findings (2026-12-14)
+
+**Scope:** source inspection at baseline commit `0ed4543e56a75ea4b7c5f073877928f99d4693fe`. This is a static code audit, not a runtime/build validation.
+
+### [CODE-VERIFIED] Active entry point and orchestration
+- `MainActivity.startBatchOptimization()` calls `VideoOptimizer.optimize(...)` for video inputs.
+- `VideoOptimizer.optimize()` constructs `TranscodeSession(...).execute()`.
+- `TranscodeSession.execute()` order is:
+  1. `openSource()`
+  2. `setupEglContextOnly()`
+  3. `setupDecoderSurface()`
+  4. `createDecoder()`
+  5. `resolveAdaptiveFps()`
+  6. `prepareAudio()`
+  7. `createOutput()`
+  8. `createEncoder()`
+  9. `attachEncoderEglSurface()`
+  10. `setupGlProgramsAndPool()`
+  11. `runDecodeLoop()`
+  12. `finishOutput()`
+  13. `releaseAll()` in finally; failed outputs are discarded.
+
+### [CODE-VERIFIED] Significant architectural finding: two parallel video architectures
+- The live `VideoOptimizer.kt` contains its own encoder setup, EGL renderer, FBO pool, shader programs, audio muxing, and decoder loop.
+- The live file does not import or reference `QualcommEncoderConfig`, `PassGraph`, or the separate `FboAliasPlan` / `VoShaders` implementation by their class/object names.
+- `PassGraph.kt` itself describes its code as not directly integrated with VideoOptimizer (comment near its class declaration).
+- Therefore, these files must currently be treated as a separate / experimental architecture, not as active stages in the production `VideoOptimizer.optimize()` path. This is a high-priority integration/dead-code question, not an assumption that the newer architecture is superior.
+
+### [CODE-VERIFIED] Active encoder path in VideoOptimizer
+- `TranscodeSession.createEncoder()` enumerates hardware encoder codecs and tries AVC first, then HEVC.
+- Candidates whose names match Qualcomm hints are sorted first; this is a preference heuristic inside VideoOptimizer, not use of `QualcommEncoderConfig`.
+- For each candidate, it tries an advanced configuration, then a less advanced configuration.
+- Advanced configuration requests VBR, surface input, output FPS, I-frame interval 1 second, BT.709 limited-range SDR metadata, no B-frames where supported, no frame dropping where supported, and profile/level where reported supported. AVC requests High profile and level 4.2 at >=60fps or 4.1 below; HEVC requests Main profile / Main Tier 4.1.
+- If enumerated candidates fail, it falls back to `MediaCodec.createEncoderByType(AVC)`.
+- Actual codec name and selected format are logged. Runtime logs are required to know which codec path was selected on the target phone.
+- The current `TranscodeSession` fields initialize output to 1080x1920, 60fps, and 9.5 Mbps, but adaptive logic may alter output FPS / bitrate later. Do not report these initial field values as guaranteed final output settings.
+
+### [CODE-VERIFIED] Audio and output
+- The active session detects a source audio track and prepares an audio source.
+- `createOutput()` creates an MP4 MediaMuxer in cache.
+- `startMuxer()` adds the encoder's video output format and, if present, the prepared audio format.
+- `finishOutput()` signals encoder EOS, drains video, writes remaining audio, stops/releases muxer, then publishes the file to Movies/SnapHD through MediaStore (or legacy public Movies path).
+- Need further audit of audio passthrough/transcode selection, timestamp alignment, and error cases.
+
+### [CODE-VERIFIED] Decoder path
+- `createDecoder()` builds a cleaned decoder MediaFormat from the source format and configures the chosen hardware decoder against the decoder Surface.
+- Hardware decoders are enumerated and Qualcomm-like names are preferred; capability support is checked with `isFormatSupported` where possible.
+- If no enumerated hardware decoder succeeds, a type-based non-software fallback is attempted; otherwise the session fails.
+- Exact transfer/color metadata propagation and decoder output timestamp handling still need line-by-line review.
+
+### Updated immediate priorities
+1. Audit `resolveAdaptiveFps()` and frame scheduling in `runDecodeLoop()` together; verify source timestamps, frame dropping/blending, encoder presentation timestamps, and monotonicity.
+2. Audit all shader setup / draw passes in the active `TranscodeSession`; compare them with the separate PassGraph architecture to determine duplication, intended migration status, and whether either is incomplete.
+3. Inspect `QualcommEncoderConfig.kt` independently. It contains its own encoder plan, vendor-parameter probing, ROI/frame-control logic, EGL surface emitter, and output drain/muxer sink. Do not merge it into the live path until a design review and controlled benchmark show a concrete advantage.
+4. Verify the selected codec and negotiated output format from actual device logs and MediaExtractor inspection of exported MP4 files.
+5. Do not change codec order, output FPS, bitrate, or shader stages until the baseline output is captured and recipient-side comparison is repeatable.
