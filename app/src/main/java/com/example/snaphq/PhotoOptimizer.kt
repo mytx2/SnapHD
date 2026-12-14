@@ -22,7 +22,6 @@ import android.opengl.GLUtils
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -75,13 +74,11 @@ object PhotoOptimizer {
             }
         }
 
-        val jpegBytes = try {
-            encodeCleanJpeg(outBitmap)
+        val savedUri = try {
+            saveBitmapJpegToGallery(context, outBitmap)
         } finally {
             if (!outBitmap.isRecycled) outBitmap.recycle()
         }
-        onProgress(94)
-        val savedUri = saveJpegToGallery(context, jpegBytes)
         onProgress(100)
         return savedUri
     }
@@ -126,7 +123,8 @@ object PhotoOptimizer {
                 val r = android.graphics.Color.red(c) / 255f
                 val g = android.graphics.Color.green(c) / 255f
                 val b = android.graphics.Color.blue(c) / 255f
-                val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                fun eotf(v: Float) = if (v <= 0.04045f) v / 12.92f else Math.pow(((v + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
+                val l = 0.2126f * eotf(r) + 0.7152f * eotf(g) + 0.0722f * eotf(b)
                 values[n++] = l
                 sum += l
             }
@@ -289,12 +287,43 @@ object PhotoOptimizer {
 
     private fun evenDim(v: Int): Int = (v and -2).coerceAtLeast(2)
 
-    private fun encodeCleanJpeg(bitmap: Bitmap): ByteArray {
-        val baos = ByteArrayOutputStream()
-        check(bitmap.compress(Bitmap.CompressFormat.JPEG, 94, baos)) {
-            "تعذر ترميز الصورة بصيغة JPEG"
+    private fun saveBitmapJpegToGallery(context: Context, bitmap: Bitmap): Uri {
+        val now = System.currentTimeMillis()
+        val displayName = "SnapHD_Photo_$now.jpg"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/SnapHD")
+                put(MediaStore.Images.Media.DATE_TAKEN, now)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("فشل إنشاء سجل الصورة")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)) { "فشل ترميز JPEG" }
+                } ?: throw IllegalStateException("فشل فتح ملف الصورة")
+                resolver.update(uri, ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }, null, null)
+                return uri
+            } catch (e: Exception) {
+                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val picsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            val outDir = File(picsDir, "SnapHD").apply { if (!exists()) mkdirs() }
+            val outFile = File(outDir, displayName)
+            FileOutputStream(outFile).use {
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 94, it)) { "فشل ترميز JPEG" }
+            }
+            MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("image/jpeg"), null)
+            return Uri.fromFile(outFile)
         }
-        return baos.toByteArray()
     }
 
     private fun saveJpegToGallery(context: Context, bytes: ByteArray): Uri {
@@ -388,19 +417,25 @@ private class PhotoGlSession(
 
             val srcTex = uploadSourceSrgb(srcBitmap)
             if (!srcBitmap.isRecycled) srcBitmap.recycle()
-            val tmpH = allocFbo(0, dstW, srcH, halfFloat = true)
-            val linearResampled = allocFbo(1, dstW, dstH, halfFloat = true)
             val workBase = allocFbo(2, dstW, dstH, halfFloat = true)
-
-            runLanczosPass(srcTex, tmpH.fbo, dstW, srcH, axis = 0, srcLen = srcW, ratio = srcW.toFloat() / dstW)
-            runLanczosPass(tmpH.tex, linearResampled.fbo, dstW, dstH, axis = 1, srcLen = srcH, ratio = srcH.toFloat() / dstH)
-            GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0)
-            deleteFboSlot(0)
+            val sameSize = srcW == dstW && srcH == dstH
+            val colorInputTex: Int
+            if (sameSize) {
+                colorInputTex = srcTex
+            } else {
+                val tmpH = allocFbo(0, dstW, srcH, halfFloat = true)
+                val linearResampled = allocFbo(1, dstW, dstH, halfFloat = true)
+                runLanczosPass(srcTex, tmpH.fbo, dstW, srcH, axis = 0, srcLen = srcW, ratio = srcW.toFloat() / dstW)
+                runLanczosPass(tmpH.tex, linearResampled.fbo, dstW, dstH, axis = 1, srcLen = srcH, ratio = srcH.toFloat() / dstH)
+                GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0)
+                deleteFboSlot(0)
+                colorInputTex = linearResampled.tex
+            }
             onProgress(55)
 
             val toOkLab = if (preset == ColorPreset.SNAPHD_VIVID) 1 else 0
-            runColorConvertPass(linearResampled.tex, workBase.fbo, dstW, dstH, isP3 = if (isP3) 1 else 0, toOkLab = toOkLab)
-            deleteFboSlot(1)
+            runColorConvertPass(colorInputTex, workBase.fbo, dstW, dstH, isP3 = if (isP3) 1 else 0, toOkLab = toOkLab)
+            if (sameSize) GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0) else deleteFboSlot(1)
             onProgress(65)
 
             val outTarget = allocFbo(3, dstW, dstH, halfFloat = false)
@@ -1085,6 +1120,7 @@ void main() {
         float b2 = g2Up - g3Up;
 
         float daylight = 1.0 - clamp((0.42 - uLAvg) / 0.35, 0.0, 1.0);
+        float shadowTail = 1.0 - smoothstep(0.025, 0.12, uL05);
         float dL = remapBand(b0, mix(1.24, 1.56, daylight), 0.070, L, skin)
                  + remapBand(b1, mix(1.16, 1.34, daylight), 0.105, L, skin)
                  + remapBand(b2, 1.14, 0.150, L, skin);
@@ -1094,7 +1130,7 @@ void main() {
 
         // تعميق الظلال وإزالة الطبقة الرمادية الباهتة بدون طمس السواد
         float night = clamp((0.34 - uLAvg) / 0.30, 0.0, 1.0) * clamp((uIso - 100.0) / 900.0 + 0.35, 0.0, 1.0);
-        float shadowDepth = -mix(0.048, 0.018, night) * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
+        float shadowDepth = -mix(0.048, 0.018, night) * (1.0 - 0.55 * shadowTail) * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
         // إبراز الميدتون بوضوح مع حماية الإضاءة العالية من الحرق
         float midPop = mix(0.018, 0.036, daylight) * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
         float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
@@ -1110,8 +1146,10 @@ void main() {
     }
 
     float yLinear = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
-    float shoulder = max(0.0, yLinear - 0.72);
-    float mappedY = yLinear <= 0.72 ? yLinear : 0.72 + 0.28 * (1.0 - exp(-shoulder / 0.28));
+    float shoulderStart = mix(0.78, 0.66, smoothstep(0.72, 0.97, uL95));
+    float shoulder = max(0.0, yLinear - shoulderStart);
+    float shoulderSpan = 1.0 - shoulderStart;
+    float mappedY = yLinear <= shoulderStart ? yLinear : shoulderStart + shoulderSpan * (1.0 - exp(-shoulder / max(shoulderSpan, 0.02)));
     linearRgb *= mappedY / max(yLinear, 1e-5);
     vec3 outSrgb = srgbOetf(linearRgb);
     float luma = dot(outSrgb, vec3(0.2126, 0.7152, 0.0722));
