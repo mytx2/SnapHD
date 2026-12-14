@@ -696,12 +696,12 @@ void main() {
     ivec2 maxCoord = textureSize(uSrcTex, 0) - 1;
 
     vec4 c0 = texelFetch(uSrcTex, clamp(coord, ivec2(0), maxCoord), 0);
-    vec3 cm1 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - uAxis, maxCoord * 0, maxCoord), 0).rgb);
-    vec3 cp1 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + uAxis, maxCoord * 0, maxCoord), 0).rgb);
-    vec3 cm2 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - 2 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
-    vec3 cp2 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + 2 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
-    vec3 cm3 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - 3 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
-    vec3 cp3 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + 3 * uAxis, maxCoord * 0, maxCoord), 0).rgb);
+    vec3 cm1 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - uAxis, ivec2(0), maxCoord), 0).rgb);
+    vec3 cp1 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + uAxis, ivec2(0), maxCoord), 0).rgb);
+    vec3 cm2 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - 2 * uAxis, ivec2(0), maxCoord), 0).rgb);
+    vec3 cp2 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + 2 * uAxis, ivec2(0), maxCoord), 0).rgb);
+    vec3 cm3 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord - 3 * uAxis, ivec2(0), maxCoord), 0).rgb);
+    vec3 cp3 = rgbToYuv709(texelFetch(uSrcTex, clamp(coord + 3 * uAxis, ivec2(0), maxCoord), 0).rgb);
 
     vec3 center = rgbToYuv709(c0.rgb);
     vec3 filtered = W_C0 * center
