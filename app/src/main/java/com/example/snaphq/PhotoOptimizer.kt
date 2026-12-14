@@ -810,7 +810,7 @@ private class PhotoGlSession(
         GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
         checkGlError("readback pack state")
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(out)
+        val rowPixels = IntArray(w)
         val capacityLong = w.toLong() * 128L * 4L
         require(capacityLong in 1..Int.MAX_VALUE.toLong()) { "Readback chunk exceeds buffer limit" }
         val chunkBuffer = ByteBuffer.allocateDirect(capacityLong.toInt()).order(ByteOrder.nativeOrder())
@@ -833,20 +833,20 @@ private class PhotoGlSession(
                 check(glError == GLES30.GL_NO_ERROR) {
                     "glReadPixels failed: 0x${Integer.toHexString(glError)} at row $row (glY=$glY)"
                 }
-                chunkBuffer.position(0)
-                val stripe = Bitmap.createBitmap(w, chunkHeight, Bitmap.Config.ARGB_8888)
-                try {
-                    stripe.copyPixelsFromBuffer(chunkBuffer)
-                    // glReadPixels returns each chunk bottom-to-top. Flip the
-                    // chunk into top-to-bottom raw bitmap coordinates before
-                    // stitching it; no EXIF coordinates are involved here.
-                    val flipChunk = Matrix().apply {
-                        setScale(1f, -1f)
-                        postTranslate(0f, (row * 2 + chunkHeight).toFloat())
+                // glReadPixels returns rows in GL bottom-to-top order.
+                // Map every row directly into the unrotated sensor bitmap.
+                for (rowInChunk in 0 until chunkHeight) {
+                    val bitmapY = glReadbackBitmapY(h, glY, rowInChunk)
+                    val byteRowOffset = rowInChunk * w * 4
+                    for (x in 0 until w) {
+                        val offset = byteRowOffset + x * 4
+                        val red = chunkBuffer.get(offset).toInt() and 0xff
+                        val green = chunkBuffer.get(offset + 1).toInt() and 0xff
+                        val blue = chunkBuffer.get(offset + 2).toInt() and 0xff
+                        val alpha = chunkBuffer.get(offset + 3).toInt() and 0xff
+                        rowPixels[x] = (alpha shl 24) or (red shl 16) or (green shl 8) or blue
                     }
-                    canvas.drawBitmap(stripe, flipChunk, null)
-                } finally {
-                    stripe.recycle()
+                    out.setPixels(rowPixels, 0, w, 0, bitmapY, w, 1)
                 }
                 row += chunkHeight
             }
@@ -1489,3 +1489,19 @@ void main() {
     fragColor = vec4(outSrgb, 1.0);
 }
 """.trimIndent()
+
+
+/** Converts a GL readback row into the top-origin raw bitmap row. */
+internal fun glReadbackBitmapY(fboHeight: Int, glY: Int, rowInChunk: Int): Int {
+    require(fboHeight > 0 && glY >= 0 && rowInChunk >= 0 && glY + rowInChunk < fboHeight)
+    return fboHeight - 1 - (glY + rowInChunk)
+}
+
+/** Maps raw sensor pixel coordinates to the destination after EXIF 90/270 rotation. */
+internal fun exifRotatedPixel(
+    x: Int, y: Int, width: Int, height: Int, orientation: Int
+): Pair<Int, Int> = when (orientation) {
+    6 -> (height - 1 - y) to x       // ORIENTATION_ROTATE_90
+    8 -> y to (width - 1 - x)        // ORIENTATION_ROTATE_270
+    else -> x to y
+}
