@@ -727,10 +727,10 @@ private class PhotoGlSession(
         GLES20.glUseProgram(lanczosProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrc"), 0)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uAxis"), axis)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(lanczosProg, "uSrcLen"), srcLen)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(lanczosProg, "uRatio"), ratio)
+        setUniform1i(lanczosProg, "uSrc", 0)
+        setUniform1i(lanczosProg, "uAxis", axis)
+        setUniform1i(lanczosProg, "uSrcLen", srcLen)
+        setUniform1f(lanczosProg, "uRatio", ratio)
         drawQuad(lanczosProg)
     }
 
@@ -750,9 +750,9 @@ private class PhotoGlSession(
         GLES20.glUseProgram(colorConvProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uSrc"), 0)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uIsP3"), isP3)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(colorConvProg, "uToOkLab"), toOkLab)
+        setUniform1i(colorConvProg, "uSrc", 0)
+        setUniform1i(colorConvProg, "uIsP3", isP3)
+        setUniform1i(colorConvProg, "uToOkLab", toOkLab)
         drawQuad(colorConvProg)
     }
 
@@ -779,11 +779,11 @@ private class PhotoGlSession(
         GLES20.glUseProgram(wienerProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(wienerProg, "uSrc"), 0)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uSigmaL"), sigmaL)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uSigmaC"), sigmaC)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uMixL"), mixL)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(wienerProg, "uMixC"), mixC)
+        setUniform1i(wienerProg, "uSrc", 0)
+        setUniform1f(wienerProg, "uSigmaL", sigmaL)
+        setUniform1f(wienerProg, "uSigmaC", sigmaC)
+        setUniform1f(wienerProg, "uMixL", mixL)
+        setUniform1f(wienerProg, "uMixC", mixC)
         drawQuad(wienerProg)
     }
 
@@ -796,7 +796,7 @@ private class PhotoGlSession(
         GLES20.glUseProgram(gaussProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(gaussProg, "uSrc"), 0)
+        setUniform1i(gaussProg, "uSrc", 0)
         drawQuad(gaussProg)
     }
 
@@ -816,21 +816,21 @@ private class PhotoGlSession(
         GLES20.glUseProgram(finalGradeProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g0Tex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG0"), 0)
+        setUniform1i(finalGradeProg, "uG0", 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g1Tex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG1"), 1)
+        setUniform1i(finalGradeProg, "uG1", 1)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g2Tex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG2"), 2)
+        setUniform1i(finalGradeProg, "uG2", 2)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g3Tex)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG3"), 3)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uVivid"), if (vivid) 1 else 0)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uLAvg"), scene.lAvg)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uL05"), scene.l05)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uL95"), scene.l95)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uIso"), scene.iso.toFloat())
+        setUniform1i(finalGradeProg, "uG3", 3)
+        setUniform1i(finalGradeProg, "uVivid", if (vivid) 1 else 0)
+        setUniform1f(finalGradeProg, "uLAvg", scene.lAvg)
+        setUniform1f(finalGradeProg, "uL05", scene.l05)
+        setUniform1f(finalGradeProg, "uL95", scene.l95)
+        setUniform1f(finalGradeProg, "uIso", scene.iso.toFloat())
         drawQuad(finalGradeProg)
         for (i in 3 downTo 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
@@ -938,6 +938,21 @@ private class PhotoGlSession(
             w <= maxViewportWidth && h <= maxViewportHeight) {
             "$stage dimensions ${w}x${h} exceed GL limits: texture=$maxTextureSize viewport=${maxViewportWidth}x${maxViewportHeight}"
         }
+    }
+
+    private fun setUniform1i(program: Int, name: String, value: Int) {
+        val location = GLES20.glGetUniformLocation(program, name)
+        check(location >= 0) { "Uniform '$name' is unavailable in program $program" }
+        if (name == "uSrc" || name.startsWith("uG")) {
+            require(value in 0..3) { "Sampler '$name' must use a texture unit index (0..3), got $value" }
+        }
+        GLES20.glUniform1i(location, value)
+    }
+
+    private fun setUniform1f(program: Int, name: String, value: Float) {
+        val location = GLES20.glGetUniformLocation(program, name)
+        check(location >= 0) { "Uniform '$name' is unavailable in program $program" }
+        GLES20.glUniform1f(location, value)
     }
 
     private fun checkGlError(stage: String) {
