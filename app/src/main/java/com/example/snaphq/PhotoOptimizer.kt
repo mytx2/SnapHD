@@ -859,63 +859,6 @@ private class PhotoGlSession(
         return out
     }
 
-    private fun readBackBitmap(fbo: Int, w: Int, h: Int): Bitmap {
-        validateGlDimensions(w, h, "readback")
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
-        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            "Output framebuffer incomplete: 0x${Integer.toHexString(status)}"
-        }
-        checkGlError("output FBO bind and completeness check")
-
-        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
-        GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
-        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
-        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
-        checkGlError("readback pack state")
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(out)
-        val capacityLong = w.toLong() * 128L * 4L
-        require(capacityLong in 1..Int.MAX_VALUE.toLong()) { "Readback chunk exceeds buffer limit" }
-        val chunkBuffer = ByteBuffer.allocateDirect(capacityLong.toInt()).order(ByteOrder.nativeOrder())
-        var row = 0
-        try {
-            while (row < h) {
-                val chunkHeight = minOf(128, h - row)
-                if (w <= 0 || chunkHeight <= 0) break
-                val glY = h - row - chunkHeight
-                require(glY >= 0) {
-                    "Invalid glY=$glY (height=$h, row=$row, chunkHeight=$chunkHeight)"
-                }
-                require(row >= 0 && row + chunkHeight <= h) {
-                    "Invalid readback chunk (height=$h, row=$row, chunkHeight=$chunkHeight)"
-                }
-                chunkBuffer.clear()
-                chunkBuffer.limit(w * chunkHeight * 4)
-                GLES30.glReadPixels(0, glY, w, chunkHeight, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, chunkBuffer)
-                val glError = GLES30.glGetError()
-                check(glError == GLES30.GL_NO_ERROR) {
-                    "glReadPixels failed: 0x${Integer.toHexString(glError)} at row $row (glY=$glY)"
-                }
-                chunkBuffer.position(0)
-                val stripe = Bitmap.createBitmap(w, chunkHeight, Bitmap.Config.ARGB_8888)
-                try {
-                    stripe.copyPixelsFromBuffer(chunkBuffer)
-                    canvas.drawBitmap(stripe, 0f, row.toFloat(), null)
-                } finally {
-                    stripe.recycle()
-                }
-                row += chunkHeight
-            }
-        } catch (t: Throwable) {
-            out.recycle()
-            throw t
-        } finally {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        }
-        return out
-    }
-
     private fun drawQuad(program: Int) {
         checkGlError("before shader draw pass")
         val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
