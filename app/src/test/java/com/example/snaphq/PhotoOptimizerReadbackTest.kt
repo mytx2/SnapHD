@@ -10,19 +10,28 @@ class PhotoOptimizerReadbackTest {
         val height = 389
         // Asymmetric values make both axes and every grid line distinguishable.
         val source = Array(height) { y ->
-            IntArray(width) { x -> (y * 1009) xor (x * 9176) xor ((x / 11) shl 5) xor (y / 13) }
+            IntArray(width) { x ->
+                val edge = when {
+                    y < 7 -> 0x13570000
+                    y >= height - 7 -> 0x24680000
+                    x < 5 -> 0x00001357
+                    x >= width - 5 -> 0x00002468
+                    else -> 0
+                }
+                edge xor (y * 1009) xor (x * 9176) xor ((x / 11) shl 5) xor (y / 13)
+            }
         }
 
-        // Simulate consecutive glReadPixels calls. Each chunk is returned
-        // bottom-to-top, then mapped into the assembled unrotated bitmap.
+        // Simulate consecutive glReadPixels calls using the fullscreen quad's
+        // top-origin row mapping; each row is copied without a Y inversion.
         val assembled = Array(height) { IntArray(width) }
         var topRow = 0
         while (topRow < height) {
             val chunkHeight = minOf(128, height - topRow)
-            val glY = height - topRow - chunkHeight
+            val glY = topRow
             for (rowInChunk in 0 until chunkHeight) {
                 val bitmapY = glReadbackBitmapY(height, glY, rowInChunk)
-                val sourceY = height - 1 - (glY + rowInChunk)
+                val sourceY = glY + rowInChunk
                 for (x in 0 until width) assembled[bitmapY][x] = source[sourceY][x]
             }
             topRow += chunkHeight
