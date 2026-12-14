@@ -898,32 +898,23 @@ private class PhotoGlSession(
     private fun drawQuad(program: Int) {
         checkGlError("before shader draw pass")
         val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
-        val texLoc = GLES20.glGetAttribLocation(program, "aTextureCoord")
         val maxAttribs = IntArray(1)
         GLES20.glGetIntegerv(GLES20.GL_MAX_VERTEX_ATTRIBS, maxAttribs, 0)
         checkGlError("query vertex attribute limit")
         check(posLoc >= 0 && posLoc < maxAttribs[0]) { "Invalid aPosition attribute location: $posLoc" }
-        check(texLoc >= 0 && texLoc < maxAttribs[0]) { "Invalid aTextureCoord attribute location: $texLoc" }
         val positionSize = 2
-        val textureCoordSize = 2
         val strideBytes = 8
-        check(positionSize in 1..4 && textureCoordSize in 1..4 && strideBytes >= 0) { "Invalid vertex attribute layout" }
+        check(positionSize in 1..4 && strideBytes >= 0) { "Invalid vertex attribute layout" }
         quadVerts.position(0)
-        quadTex.position(0)
         GLES20.glEnableVertexAttribArray(posLoc)
         checkGlError("enable aPosition attribute")
         GLES20.glVertexAttribPointer(posLoc, positionSize, GLES20.GL_FLOAT, false, strideBytes, quadVerts)
         checkGlError("set aPosition pointer")
-        GLES20.glEnableVertexAttribArray(texLoc)
-        checkGlError("enable aTextureCoord attribute")
-        GLES20.glVertexAttribPointer(texLoc, textureCoordSize, GLES20.GL_FLOAT, false, strideBytes, quadTex)
-        checkGlError("set aTextureCoord pointer")
         val drawCount = 4
         check(drawCount > 0) { "Invalid draw vertex count: $drawCount" }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, drawCount)
         checkGlError("glDrawArrays GL_TRIANGLE_STRIP count=$drawCount")
         GLES20.glDisableVertexAttribArray(posLoc)
-        GLES20.glDisableVertexAttribArray(texLoc)
         checkGlError("disable vertex attributes")
     }
 
@@ -1120,11 +1111,8 @@ private class PhotoGlSession(
 private val VERTEX_SHADER = """
 #version 300 es
 in vec4 aPosition;
-in vec4 aTextureCoord;
-out vec2 vTexCoord;
 void main() {
     gl_Position = aPosition;
-    vTexCoord = aTextureCoord.xy;
 }
 """.trimIndent()
 
