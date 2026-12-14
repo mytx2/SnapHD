@@ -304,3 +304,74 @@ Use these labels consistently in future entries:
 3. Inspect `QualcommEncoderConfig.kt` independently. It contains its own encoder plan, vendor-parameter probing, ROI/frame-control logic, EGL surface emitter, and output drain/muxer sink. Do not merge it into the live path until a design review and controlled benchmark show a concrete advantage.
 4. Verify the selected codec and negotiated output format from actual device logs and MediaExtractor inspection of exported MP4 files.
 5. Do not change codec order, output FPS, bitrate, or shader stages until the baseline output is captured and recipient-side comparison is repeatable.
+
+
+## 13. Salvage assessment — advanced video components (2026-12-14)
+
+**Purpose:** Preserve advanced work and identify the lowest-risk route to reuse it. No application code was changed during this assessment.
+
+### 13.1 Important correction: what is and is not active
+- The app's active video path is still `VideoOptimizer.TranscodeSession`.
+- It already has an ES3 EGL context, an OES decoder texture, an internal V8 FBO alias/pool, and an active Vivid processing chain (Wiener -> Gaussian pyramid -> Laplacian/reconstruction -> clarity -> temporal SSIM -> blit).
+- The separate `FboAliasPlan.kt` + `PassGraph.kt` + `VoShaders.kt` form a distinct proposed v2 graph. They are not called by the active `VideoOptimizer` at the inspected baseline.
+- `VideoOptimizer.kt` does have its own in-file `V8FboAliasPlan` / `FboPool`; do not confuse that with the separate `FboAliasPlan.kt`.
+- This means the separate graph is not a completely disconnected pile of shaders: its PassGraph comments explicitly describe a staged integration contract. It expects the active path to render PRE_SDR + Wiener into its G0W target, then invokes passes 3–20 and returns CP for final output. That contract is useful for a future migration.
+
+### 13.2 PassGraph / FboAliasPlan / VoShaders — salvage value
+**[CODE-VERIFIED]**
+- `PassGraph.kt` implements a staged GLES 3.0 post-processing graph: Gaussian pyramid, coarse-to-fine forward/backward Lucas–Kanade optical flow, saliency, Laplacian bands, saliency-modulated reconstruction, JND-bounded background smoothing, clarity grade, motion-compensated temporal SSIM/MCTF, and 4:2:0 chroma pre-compensation.
+- Tunables are centralized in `V2Tuning`, including pyramid gains, flow iterations/displacement, saliency prior, background smoothing, clarity/skin protection, temporal trust/reject, and chroma pre-compensation.
+- `FboAliasPlan.kt` has an explicit pass schedule (0–21), inclusive resource live ranges, transient texture interval coloring, persistent double-buffered history textures, RGBA16F targets, history clearing, and an allocation/memory description.
+- `VoShaders.kt` contains the shader implementation set referenced by PassGraph.
+- The separate graph's intended boundary is clear: active caller owns PRE_SDR and Wiener; PassGraph owns passes 3–20; final BLIT/OETF/dither remains in caller.
+- It requires an ES3 context and GLES30. The active VideoOptimizer already requests an ES3 EGL config/context, so there is no immediate context-version mismatch apparent from static inspection. Runtime FBO/precision/performance still need validation.
+- FboAliasPlan uses RGBA16F textures. Its own `describe()` estimates memory; capture that estimate at target output dimensions and measure actual GPU memory/performance before enabling it at full resolution.
+- `PassGraph.run(hasHistory)` assumes the caller has advanced the plan for the frame, rendered G0W into the graph's G0W target, and invalidated history on first frame / scene cut / timestamp gap. This caller contract must be implemented explicitly.
+- Flow targets and persistent histories are consumed by later passes. The integration must not skip plan parity advancement, history clearing, or correct target binding.
+
+**Assessment:** Preserve this as a promising, substantial alternative post-processing graph. Do not copy shader code into VideoOptimizer or discard the current V8 path. Best route is a feature-flagged, isolated integration branch after a written interface map. First integrate the graph in a way that allows deterministic A/B against current SNAPHD_VIVID, then measure quality, GPU time, memory, dropped frames, thermal behavior, and recipient-side result.
+
+### 13.3 QualcommEncoderConfig.kt — salvage value
+**[CODE-VERIFIED]**
+- `QualcommEncoderConfig` is more than a bitrate helper. It contains:
+  - An adaptive `Plan` generator using dimensions, FPS, source P-frame bit cost percentile, correlation/rho, luma, motion, and a downstream bitrate assumption.
+  - QTI vendor-parameter discovery through `MediaCodec.supportedVendorParameters`.
+  - Optional ROI, LTR, and initial I/P QP controls with runtime rejection fallback.
+  - Encoder MediaFormat construction with capability-based bitrate clamping, bitrate mode, surface input, frame rate, I-frame interval, BT.709 limited-range SDR tags, AVC High profile/level selection, and optional QP/vendor keys.
+  - Encoder creation with optional settings first and a reduced fallback configuration.
+  - A background `EncoderOutputDrain` with bounded in-flight frame permits, pending-PTS tracking, EOS handling, and output-sample delivery.
+  - `SharedAvMuxerSink` for video/audio sample coordination.
+  - `SurfaceFrameEmitter` for single-thread EGL frame submission, monotonic CFR timestamps, per-frame QTI controls, and encoder backpressure.
+- This is a reusable encoder subsystem, but it is not wired into the current active VideoOptimizer path.
+- The adaptive bitrate model's `downstreamBps` default (5.25 Mbps) and multipliers are heuristics. They are not measured Snapchat server limits and must not be treated as facts.
+- QTI vendor extensions are device/codec-specific. Only parameters actually advertised by the selected codec are attempted, but their semantic support and ROI payload format still need authoritative validation and device logs.
+- The current plan prefers CBR when supported, then VBR; active VideoOptimizer currently follows a different configuration path. This difference must be deliberate and benchmarked, not silently merged.
+- `SurfaceFrameEmitter` generates CFR timestamps from frame index and FPS starting at zero. Integrating it requires aligning video/audio start time and ensuring the current frame-selection logic's PTS semantics are preserved.
+- `EncoderOutputDrain` enforces a strict output-PTS match to submitted PTS with a 1 microsecond tolerance (including a near-match check). This is a potential compatibility risk until tested on the exact target encoder; do not weaken or retain the assertion without measured behavior.
+- `SharedAvMuxerSink` starts muxing when encoder output format arrives and interleaves audio writes up to each video PTS. Audio sync, muxer lifecycle, and EOS behavior require end-to-end tests.
+- `ConfiguredEncoder.close()` and drain shutdown lifecycle need stress testing for all success/failure paths before production adoption.
+
+**Assessment:** Keep this module. It is a credible candidate for a modular encoder backend, particularly because it already contains bounded backpressure and explicit per-frame PTS accounting. Do not assume QTI ROI/LTR or its bitrate plan improves delivered quality. Start by testing the plain encoder/drain/emitter path with all vendor extensions disabled; then enable one advertised extension at a time only if logs and recipient-side results justify it.
+
+### 13.4 Recommended preservation / integration strategy
+1. **Freeze the current baseline:** retain the inspected commit and capture current output samples / logs before changes.
+2. **Do not merge the two subsystems together in one change.** Separate post-processing graph integration from encoder backend integration.
+3. **Create an adapter boundary for PassGraph:** caller supplies G0W input, frame/history lifecycle, output CP texture, and final output conversion. Reuse the graph's own FboAliasPlan rather than trying to alias its targets into the existing V8 pool without proof.
+4. **Create an encoder backend interface:** keep current encoder as baseline backend; add the Qualcomm module behind a selectable experimental backend. Preserve frame selection and PTS policy as an explicit contract between renderer and encoder.
+5. **Use feature flags / separate branches:** no default behavior change until tests pass.
+6. **Validate in stages:** compile -> shader compile/link -> FBO completeness -> short clip -> long clip -> mixed source formats -> performance/thermal -> file metadata -> recipient-side A/B.
+7. **Keep each stage reversible.** Do not simultaneously replace the renderer graph, frame scheduler, codec configuration, and muxer.
+
+### 13.5 New open questions
+- Does PassGraph's optical flow and temporal history reset correctly on variable frame intervals, frame drops, scene cuts, and the current 30fps drop/blend mode?
+- Are all shader inputs/outputs in a consistent linear-light or display-referred domain, especially around PRE_SDR, clarity, and final OETF/dither?
+- Does PassGraph's CP pre-compensation actually survive the selected encoder's 4:2:0 chroma sampling and Snapchat's later transcode, or does it create ringing/overshoot?
+- What is the measured RGBA16F allocation and GPU time at 1080x1920 on the S26 Ultra?
+- Which encoder name/MIME is actually selected on the target device? Which QTI parameters are advertised?
+- Does the QTI ROI payload syntax match the selected codec implementation?
+- Does the encoder preserve exact submitted PTS, or does it quantize/offset timestamps beyond the current drain's 1us tolerance?
+- Is the separate Qualcomm drain robust if the encoder outputs config buffers, zero-sized EOS, reordered output, or an output PTS that differs slightly from submitted PTS?
+- Does the encoder backend's CBR preference produce a better or worse result than current VBR after Snapchat processing?
+
+### 13.6 Current preservation decision
+**Decision:** No advanced file is to be deleted or considered wasted. Preserve `PassGraph.kt`, `FboAliasPlan.kt`, `VoShaders.kt`, and `QualcommEncoderConfig.kt` as experimental subsystems with distinct responsibilities. The next engineering task is interface and runtime validation, not a wholesale merge.
