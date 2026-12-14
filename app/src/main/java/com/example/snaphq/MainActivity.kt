@@ -186,6 +186,7 @@ class MainActivity : ComponentActivity() {
         workerExecutor.execute {
             val outputs = ArrayList<Pair<Uri, Boolean>>()
             var failedCount = 0
+            var firstFailure: String? = null
 
             for ((idx, uri) in uris.withIndex()) {
                 val currentNum = idx + 1
@@ -211,9 +212,12 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     outputs.add(outUri to isImage)
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     failedCount++
-                    android.util.Log.e("SnapHD", "Optimization failed", e)
+                    if (firstFailure == null) {
+                        firstFailure = "${e.javaClass.simpleName} - ${e.message ?: "No detail"}"
+                    }
+                    android.util.Log.e("SnapHD", "Optimization failed for $uri", e)
                 }
             }
 
@@ -222,8 +226,9 @@ class MainActivity : ComponentActivity() {
                 setBusy(false)
                 if (outputs.isEmpty()) {
                     statusText.setTextColor(COLOR_ERROR)
-                    statusText.text = "فشلت المعالجة"
-                    Toast.makeText(this, "فشلت المعالجة", Toast.LENGTH_LONG).show()
+                    val detail = firstFailure ?: "Unknown error"
+                    statusText.text = "فشلت المعالجة: $detail"
+                    Toast.makeText(this, "فشلت المعالجة: $detail", Toast.LENGTH_LONG).show()
                 } else {
                     progressBar.progress = 100
                     statusText.setTextColor(COLOR_OK)
@@ -419,7 +424,7 @@ class MainActivity : ComponentActivity() {
         content.addView(actionCard, matchWrap(0, 0, 0, dp(12)))
 
         content.addView(TextView(this).apply {
-            text = "الفيديو 1080p بإطارات تلقائية • الصور 1080p sRGB نظيفة"
+            text = "الفيديو 1080p بإطارات تلقائية • الصور بالدقة الكاملة sRGB نظيفة"
             setTextColor(COLOR_TEXT_DIM)
             textSize = 12f
             gravity = Gravity.CENTER
