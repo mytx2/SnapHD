@@ -612,3 +612,24 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 - The next device-side comparison must use the same original clip, same Vivid preset, same Snapchat upload route, and recipient-saved result. Compare raw source, recovered #104 APK output, and current experimental APK output.
 - No more color/Wiener/shader edits until the recovered reference has been checked against the owner's remembered best result. The FPS correction remains a separate hypothesis and must not be mixed into the visual baseline comparison.
 - Main and the frozen recovery branch remain untouched by subsequent experimental changes.
+
+
+### 14.14 Controlled visual re-test — restore micro-contrast only — 2026-12-14
+
+**Purpose**
+- Separate the owner's negative visual result for the 0.24 experiment from the independent FPS/cadence correction.
+- Test whether restoring the pre-takeover micro-contrast value improves perceived detail while retaining the source-cadence FPS policy.
+
+**Exact change**
+- In `VideoOptimizer.kt`, changed only the active `cgMicroLoc` uniform from `0.24f` back to `0.48f`.
+- Left SourceFpsPolicy, disabled FrameGrid2to1/hold blending, bitrate selection, Wiener, vibrancy 0.62, shadow lift 0.18, tone curve, temporal SSIM, encoder, audio, and all other settings untouched.
+- Commit: `80fb32de5d637fa14cf8edb5d3084709fe99d410`.
+- Verified the branch source contains exactly `GLES20.glUniform1f(cgMicroLoc, 0.48f)`.
+
+**Build**
+- GitHub Actions run #121, ID `49326729946`, triggered by this commit.
+- Status at documentation time: in progress; no APK or test success is claimed yet.
+
+**Interpretation**
+- This is an isolated source-code change, not a visual-quality conclusion. Compare its recipient-side output against the frozen pre-takeover #104 APK and the earlier 0.24 build using the same source clip and Snapchat route.
+- If this build improves detail but still differs from the pre-takeover result, the remaining likely difference is the FPS/hold-blend path; test that independently rather than combining further color changes.
