@@ -33,7 +33,6 @@ import kotlin.math.roundToInt
 
 object PhotoOptimizer {
 
-    private const val SOFT_BYTE_BUDGET = 2_400_000
 
     private const val TILE_THRESHOLD_PIXELS = 26_000_000L
     private const val TILE_APRON = 48
@@ -292,12 +291,8 @@ object PhotoOptimizer {
 
     private fun encodeCleanJpeg(bitmap: Bitmap): ByteArray {
         val baos = ByteArrayOutputStream()
-        var quality = 95
-        while (quality >= 89) {
-            baos.reset()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-            if (baos.size() <= SOFT_BYTE_BUDGET) break
-            quality -= 2
+        check(bitmap.compress(Bitmap.CompressFormat.JPEG, 94, baos)) {
+            "تعذر ترميز الصورة بصيغة JPEG"
         }
         return baos.toByteArray()
     }
@@ -400,10 +395,12 @@ private class PhotoGlSession(
             runLanczosPass(srcTex, tmpH.fbo, dstW, srcH, axis = 0, srcLen = srcW, ratio = srcW.toFloat() / dstW)
             runLanczosPass(tmpH.tex, linearResampled.fbo, dstW, dstH, axis = 1, srcLen = srcH, ratio = srcH.toFloat() / dstH)
             GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0)
+            deleteFboSlot(0)
             onProgress(55)
 
             val toOkLab = if (preset == ColorPreset.SNAPHD_VIVID) 1 else 0
             runColorConvertPass(linearResampled.tex, workBase.fbo, dstW, dstH, isP3 = if (isP3) 1 else 0, toOkLab = toOkLab)
+            deleteFboSlot(1)
             onProgress(65)
 
             val outTarget = allocFbo(3, dstW, dstH, halfFloat = false)
@@ -448,11 +445,25 @@ private class PhotoGlSession(
                 )
             }
 
+            deleteFboSlot(2)
+            if (preset != ColorPreset.NATURAL) {
+                deleteFboSlot(4)
+                deleteFboSlot(5)
+                deleteFboSlot(6)
+                deleteFboSlot(7)
+            }
             onProgress(86)
             return readBackBitmap(outTarget.fbo, dstW, dstH)
         } finally {
             release()
         }
+    }
+
+    private fun deleteFboSlot(slot: Int) {
+        if (fbos[slot] != 0) GLES30.glDeleteFramebuffers(1, fbos, slot)
+        if (textures[slot] != 0) GLES30.glDeleteTextures(1, textures, slot)
+        fbos[slot] = 0
+        textures[slot] = 0
     }
 
     private data class FboSlot(val tex: Int, val fbo: Int)
@@ -563,10 +574,12 @@ private class PhotoGlSession(
             iso <= 1200 -> 1.85f
             else -> 2.40f
         }
-        val sigmaL = 0.0032f * isoFactor
+        val nightFactor = ((0.42f - scene.lAvg) / 0.34f).coerceIn(0f, 1f)
+        val adaptiveNoise = 1f + nightFactor * 0.55f
+        val sigmaL = 0.0032f * isoFactor * adaptiveNoise
         val sigmaC = sigmaL * 1.40f
-        val mixL = if (iso <= 120) 0.22f else 0.45f
-        val mixC = 0.42f
+        val mixL = (if (iso <= 120) 0.22f else 0.45f) + nightFactor * 0.12f
+        val mixC = 0.42f + nightFactor * 0.10f
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
@@ -1087,8 +1100,9 @@ void main() {
         float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
 
         // تشبع ذكي يعوض فقدان P3 ويحمي ألوان البشرة
+        float neutralGuard = 1.0 - smoothstep(0.008, 0.035, C);
         float vib = 0.12 + 0.38 * (1.0 - smoothstep(0.14, 0.36, C));
-        vib *= (1.0 - 0.82 * skin);
+        vib *= (1.0 - 0.82 * skin) * (1.0 - 0.96 * neutralGuard);
         vib *= (1.0 - smoothstep(0.89, 0.99, Lout));
 
         vec2 abOut = ab * (1.0 + vib);
