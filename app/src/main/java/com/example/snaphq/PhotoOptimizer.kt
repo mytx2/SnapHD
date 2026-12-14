@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.BitmapRegionDecoder
 import android.media.ExifInterface
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -32,9 +33,10 @@ import kotlin.math.roundToInt
 
 object PhotoOptimizer {
 
-    private const val TARGET_SHORT_EDGE = 1080
-    private const val TARGET_LONG_EDGE = 1920
     private const val SOFT_BYTE_BUDGET = 2_400_000
+
+    private const val TILE_THRESHOLD_PIXELS = 26_000_000L
+    private const val TILE_APRON = 48
 
     fun optimize(
         context: Context,
@@ -42,26 +44,36 @@ object PhotoOptimizer {
         preset: ColorPreset,
         onProgress: (Int) -> Unit = {}
     ): Uri {
-        onProgress(5)
+        onProgress(3)
         val iso = readIso(context, sourceUri)
-        val decoded = decodeSource(context, sourceUri)
-        onProgress(25)
+        val bounds = readBounds(context, sourceUri)
+        require(bounds.first > 0 && bounds.second > 0) { "تعذر قراءة أبعاد الصورة" }
+        val scene = computeSceneStats(context, sourceUri, bounds.first, bounds.second, iso)
+        onProgress(12)
 
-        val srcBitmap = decoded.bitmap
-        val outBitmap: Bitmap
-        try {
-            val (dstW, dstH) = computeTargetDims(srcBitmap.width, srcBitmap.height)
-            outBitmap = PhotoGlSession(
-                srcBitmap = srcBitmap,
-                isP3 = decoded.isP3,
-                dstW = dstW,
-                dstH = dstH,
-                iso = iso,
-                preset = preset,
-                onProgress = onProgress
-            ).execute()
-        } finally {
-            if (!srcBitmap.isRecycled) srcBitmap.recycle()
+        val outBitmap = if (bounds.first.toLong() * bounds.second.toLong() > TILE_THRESHOLD_PIXELS &&
+            readExifOrientation(context, sourceUri) == ExifInterface.ORIENTATION_NORMAL
+        ) {
+            processTiledSource(context, sourceUri, bounds.first, bounds.second, iso, scene, preset, onProgress)
+        } else {
+            val decoded = decodeSource(context, sourceUri)
+            try {
+                val dstW = decoded.bitmap.width and -2
+                val dstH = decoded.bitmap.height and -2
+                require(dstW >= 2 && dstH >= 2) { "أبعاد الصورة غير صالحة" }
+                PhotoGlSession(
+                    srcBitmap = decoded.bitmap,
+                    isP3 = decoded.isP3,
+                    dstW = dstW,
+                    dstH = dstH,
+                    iso = iso,
+                    scene = scene,
+                    preset = preset,
+                    onProgress = onProgress
+                ).execute()
+            } finally {
+                if (!decoded.bitmap.isRecycled) decoded.bitmap.recycle()
+            }
         }
 
         val jpegBytes = try {
@@ -69,11 +81,124 @@ object PhotoOptimizer {
         } finally {
             if (!outBitmap.isRecycled) outBitmap.recycle()
         }
-        onProgress(92)
-
+        onProgress(94)
         val savedUri = saveJpegToGallery(context, jpegBytes)
         onProgress(100)
         return savedUri
+    }
+
+    data class SceneStats(
+        val lAvg: Float = 0.45f,
+        val l05: Float = 0.04f,
+        val l95: Float = 0.92f,
+        val iso: Int = 100
+    )
+
+    private fun readBounds(context: Context, uri: Uri): Pair<Int, Int> {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        return options.outWidth to options.outHeight
+    }
+
+    private fun readExifOrientation(context: Context, uri: Uri): Int = try {
+        context.contentResolver.openInputStream(uri)?.use {
+            ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (_: Exception) { ExifInterface.ORIENTATION_NORMAL }
+
+    private fun computeSceneStats(
+        context: Context, uri: Uri, width: Int, height: Int, iso: Int
+    ): SceneStats {
+        val needed = kotlin.math.ceil(maxOf(width, height) / 256.0).toInt().coerceAtLeast(1)
+        val sample = if (needed <= 1) 1 else Integer.highestOneBit(needed - 1) shl 1
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val proxy = try {
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        } catch (_: Exception) { null } ?: return SceneStats(iso = iso)
+        try {
+            val values = FloatArray(proxy.width * proxy.height)
+            var sum = 0.0
+            var n = 0
+            for (y in 0 until proxy.height) for (x in 0 until proxy.width) {
+                val c = proxy.getPixel(x, y)
+                val r = android.graphics.Color.red(c) / 255f
+                val g = android.graphics.Color.green(c) / 255f
+                val b = android.graphics.Color.blue(c) / 255f
+                val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                values[n++] = l
+                sum += l
+            }
+            java.util.Arrays.sort(values)
+            fun percentile(p: Float) = values[((values.size - 1) * p).toInt().coerceIn(0, values.size - 1)]
+            return SceneStats((sum / n.coerceAtLeast(1)).toFloat(), percentile(0.05f), percentile(0.95f), iso)
+        } finally {
+            proxy.recycle()
+        }
+    }
+
+    private fun processTiledSource(
+        context: Context, uri: Uri, width: Int, height: Int, iso: Int,
+        scene: SceneStats, preset: ColorPreset, onProgress: (Int) -> Unit
+    ): Bitmap {
+        val outputWidth = width and -2
+        val outputHeight = height and -2
+        val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(output)
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("تعذر فتح الصورة للمعالجة المجزأة")
+        val decoder = try { BitmapRegionDecoder.newInstance(stream, false) } finally { stream.close() }
+            ?: throw IllegalStateException("صيغة الصورة لا تدعم فك المناطق")
+        try {
+            val coreW = (outputWidth + 1) / 2
+            val coreH = (outputHeight + 1) / 2
+            val cores = listOf(
+                android.graphics.Rect(0, 0, coreW, coreH),
+                android.graphics.Rect(coreW, 0, outputWidth, coreH),
+                android.graphics.Rect(0, coreH, coreW, outputHeight),
+                android.graphics.Rect(coreW, coreH, outputWidth, outputHeight)
+            )
+            cores.forEachIndexed { index, core ->
+                val left = (core.left - TILE_APRON).coerceAtLeast(0)
+                val top = (core.top - TILE_APRON).coerceAtLeast(0)
+                val right = (core.right + TILE_APRON).coerceAtMost(width)
+                val bottom = (core.bottom + TILE_APRON).coerceAtMost(height)
+                val region = android.graphics.Rect(left, top, right, bottom)
+                val tile = decoder.decodeRegion(region, BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }) ?: throw IllegalStateException("تعذر فك جزء من الصورة")
+                var processed: Bitmap? = null
+                try {
+                    val tileP3 = Build.VERSION.SDK_INT >= 26 && tile.colorSpace?.isWideGamut == true
+                    processed = PhotoGlSession(
+                        srcBitmap = tile,
+                        isP3 = tileP3,
+                        dstW = tile.width,
+                        dstH = tile.height,
+                        iso = iso,
+                        scene = scene,
+                        preset = preset,
+                        onProgress = { onProgress(18 + index * 17 + it.coerceIn(0, 10)) }
+                    ).execute()
+                    val srcCore = android.graphics.Rect(
+                        core.left - left, core.top - top,
+                        core.right - left, core.bottom - top
+                    )
+                    canvas.drawBitmap(processed, srcCore, core, null)
+                } finally {
+                    if (processed != null && !processed.isRecycled) processed.recycle()
+                    if (!tile.isRecycled) tile.recycle()
+                }
+            }
+        } catch (t: Throwable) {
+            if (!output.isRecycled) output.recycle()
+            throw t
+        } finally {
+            decoder.recycle()
+        }
+        return output
     }
 
     private data class DecodedPhoto(
@@ -163,20 +288,7 @@ object PhotoOptimizer {
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
-    private fun evenDim(v: Int): Int = (((v + 1) / 2) * 2).coerceAtLeast(16)
-
-    private fun computeTargetDims(srcW: Int, srcH: Int): Pair<Int, Int> {
-        val scale = if (srcW > srcH) {
-            min(1f, min(TARGET_LONG_EDGE.toFloat() / srcW, TARGET_SHORT_EDGE.toFloat() / srcH))
-        } else if (srcH > srcW) {
-            min(1f, min(TARGET_SHORT_EDGE.toFloat() / srcW, TARGET_LONG_EDGE.toFloat() / srcH))
-        } else {
-            min(1f, TARGET_SHORT_EDGE.toFloat() / srcW)
-        }
-        val outW = evenDim((srcW * scale).roundToInt())
-        val outH = evenDim((srcH * scale).roundToInt())
-        return outW to outH
-    }
+    private fun evenDim(v: Int): Int = (v and -2).coerceAtLeast(2)
 
     private fun encodeCleanJpeg(bitmap: Bitmap): ByteArray {
         val baos = ByteArrayOutputStream()
@@ -240,6 +352,7 @@ private class PhotoGlSession(
     private val dstW: Int,
     private val dstH: Int,
     private val iso: Int,
+    private val scene: PhotoOptimizer.SceneStats,
     private val preset: ColorPreset,
     private val onProgress: (Int) -> Unit
 ) {
@@ -279,6 +392,7 @@ private class PhotoGlSession(
             val srcH = srcBitmap.height
 
             val srcTex = uploadSourceSrgb(srcBitmap)
+            if (!srcBitmap.isRecycled) srcBitmap.recycle()
             val tmpH = allocFbo(0, dstW, srcH, halfFloat = true)
             val linearResampled = allocFbo(1, dstW, dstH, halfFloat = true)
             val workBase = allocFbo(2, dstW, dstH, halfFloat = true)
@@ -396,7 +510,7 @@ private class PhotoGlSession(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_SRGB8_ALPHA8, bitmap, 0)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, bitmap, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         return tex
     }
@@ -501,6 +615,10 @@ private class PhotoGlSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g3Tex)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uG3"), 3)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(finalGradeProg, "uVivid"), if (vivid) 1 else 0)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uLAvg"), scene.lAvg)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uL05"), scene.l05)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uL95"), scene.l95)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(finalGradeProg, "uIso"), scene.iso.toFloat())
         drawQuad(finalGradeProg)
         for (i in 3 downTo 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
@@ -759,10 +877,13 @@ vec3 linearToOKLab(vec3 c) {
     );
 }
 
+float srgbEotf1(float c) { return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+vec3 srgbEotf(vec3 c) { return vec3(srgbEotf1(c.r), srgbEotf1(c.g), srgbEotf1(c.b)); }
+
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     ivec2 maxC = textureSize(uSrc, 0) - 1;
-    vec3 rgb = texelFetch(uSrc, clamp(coord, ivec2(0), maxC), 0).rgb;
+    vec3 rgb = srgbEotf(texelFetch(uSrc, clamp(coord, ivec2(0), maxC), 0).rgb);
     if (uIsP3 == 1) {
         rgb = gamutCompress(P3_TO_SRGB * rgb);
     } else {
@@ -856,6 +977,10 @@ uniform sampler2D uG1;
 uniform sampler2D uG2;
 uniform sampler2D uG3;
 uniform int uVivid;
+uniform float uLAvg;
+uniform float uL05;
+uniform float uL95;
+uniform float uIso;
 out vec4 fragColor;
 
 const float SKIN_H = 0.8726646;
@@ -946,14 +1071,19 @@ void main() {
         float b1 = g1Up - g2Up;
         float b2 = g2Up - g3Up;
 
-        float dL = remapBand(b0, 1.52, 0.070, L, skin)
-                 + remapBand(b1, 1.32, 0.105, L, skin)
+        float daylight = 1.0 - clamp((0.42 - uLAvg) / 0.35, 0.0, 1.0);
+        float dL = remapBand(b0, mix(1.24, 1.56, daylight), 0.070, L, skin)
+                 + remapBand(b1, mix(1.16, 1.34, daylight), 0.105, L, skin)
                  + remapBand(b2, 1.14, 0.150, L, skin);
+        float gx = texelFetch(uG0, clamp(coord + ivec2(1,0), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(1,0), ivec2(0), max0), 0).x;
+        float gy = texelFetch(uG0, clamp(coord + ivec2(0,1), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(0,1), ivec2(0), max0), 0).x;
+        dL *= smoothstep(0.0025, 0.018, length(vec2(gx, gy)));
 
         // تعميق الظلال وإزالة الطبقة الرمادية الباهتة بدون طمس السواد
-        float shadowDepth = -0.048 * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
+        float night = clamp((0.34 - uLAvg) / 0.30, 0.0, 1.0) * clamp((uIso - 100.0) / 900.0 + 0.35, 0.0, 1.0);
+        float shadowDepth = -mix(0.048, 0.018, night) * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
         // إبراز الميدتون بوضوح مع حماية الإضاءة العالية من الحرق
-        float midPop = 0.032 * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
+        float midPop = mix(0.018, 0.036, daylight) * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
         float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
 
         // تشبع ذكي يعوض فقدان P3 ويحمي ألوان البشرة
@@ -965,6 +1095,10 @@ void main() {
         linearRgb = gamutCompress(okLabToLinear(vec3(Lout, abOut)));
     }
 
+    float yLinear = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
+    float shoulder = max(0.0, yLinear - 0.72);
+    float mappedY = yLinear <= 0.72 ? yLinear : 0.72 + 0.28 * (1.0 - exp(-shoulder / 0.28));
+    linearRgb *= mappedY / max(yLinear, 1e-5);
     vec3 outSrgb = srgbOetf(linearRgb);
     float luma = dot(outSrgb, vec3(0.2126, 0.7152, 0.0722));
     float grad = length(vec2(dFdx(luma), dFdy(luma)));
