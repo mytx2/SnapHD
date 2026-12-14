@@ -50,7 +50,10 @@ object PhotoOptimizer {
         onProgress(12)
 
         val orientation = readExifOrientation(context, sourceUri)
-        val outBitmap = if (bounds.first.toLong() * bounds.second.toLong() > TILE_THRESHOLD_PIXELS) {
+        val outBitmap = if (
+            bounds.first.toLong() * bounds.second.toLong() > TILE_THRESHOLD_PIXELS ||
+            maxOf(bounds.first, bounds.second) > 1792
+        ) {
             processTiledSource(context, sourceUri, bounds.first, bounds.second, orientation, iso, scene, preset, onProgress)
         } else {
             val decoded = decodeSource(context, sourceUri)
@@ -185,12 +188,21 @@ object PhotoOptimizer {
         try {
             val coreW = (rawWidth + 1) / 2
             val coreH = (rawHeight + 1) / 2
-            val cores = listOf(
-                android.graphics.Rect(0, 0, coreW, coreH),
-                android.graphics.Rect(coreW, 0, rawWidth, coreH),
-                android.graphics.Rect(0, coreH, coreW, rawHeight),
-                android.graphics.Rect(coreW, coreH, rawWidth, rawHeight)
-            )
+            // Keep each decoded region (including its apron) below GLES 3.0's
+            // minimum guaranteed 2048px texture and viewport dimensions.
+            val maxCoreSide = 1792
+            val cores = ArrayList<android.graphics.Rect>()
+            var coreTop = 0
+            while (coreTop < rawHeight) {
+                val coreBottom = minOf(coreTop + maxCoreSide, rawHeight)
+                var coreLeft = 0
+                while (coreLeft < rawWidth) {
+                    val coreRight = minOf(coreLeft + maxCoreSide, rawWidth)
+                    cores.add(android.graphics.Rect(coreLeft, coreTop, coreRight, coreBottom))
+                    coreLeft = coreRight
+                }
+                coreTop = coreBottom
+            }
             cores.forEachIndexed { index, core ->
                 val left = (core.left - TILE_APRON).coerceAtLeast(0)
                 val top = (core.top - TILE_APRON).coerceAtLeast(0)
@@ -204,6 +216,9 @@ object PhotoOptimizer {
                 var processed: Bitmap? = null
                 try {
                     val tileP3 = Build.VERSION.SDK_INT >= 26 && tile.colorSpace?.isWideGamut == true
+                    require(tile.width <= 2048 && tile.height <= 2048) {
+                        "Decoded tile exceeds GLES minimum texture limit: ${tile.width}x${tile.height}"
+                    }
                     processed = PhotoGlSession(
                         srcBitmap = tile,
                         isP3 = tileP3,
@@ -479,6 +494,9 @@ private class PhotoGlSession(
     private val textures = IntArray(8)
     private val fbos = IntArray(8)
     private var allocatedCount = 0
+    private var maxTextureSize = 0
+    private var maxViewportWidth = 0
+    private var maxViewportHeight = 0
 
     private val quadVerts: FloatBuffer = createFloatBuffer(
         floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
@@ -490,6 +508,9 @@ private class PhotoGlSession(
     fun execute(): Bitmap {
         try {
             initEgl()
+            queryGlLimits()
+            validateGlDimensions(srcBitmap.width, srcBitmap.height, "source bitmap")
+            validateGlDimensions(dstW, dstH, "destination")
             compilePrograms()
             onProgress(40)
 
@@ -623,6 +644,11 @@ private class PhotoGlSession(
                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
             )
         }
+        val framebufferStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        check(framebufferStatus == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            "Allocated framebuffer incomplete for ${w}x${h}: 0x${Integer.toHexString(framebufferStatus)}"
+        }
+        checkGlError("FBO allocation ${w}x${h}")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         return FboSlot(tex, fbo)
@@ -674,7 +700,9 @@ private class PhotoGlSession(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        validateGlDimensions(bitmap.width, bitmap.height, "source texture")
         uploadBitmapToRgba8Texture(tex, bitmap)
+        checkGlError("bitmap texture upload")
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         return tex
     }
@@ -688,8 +716,10 @@ private class PhotoGlSession(
         srcLen: Int,
         ratio: Float
     ) {
+        validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
+        checkGlError("FBO bind and viewport ${w}x${h}")
         GLES20.glUseProgram(lanczosProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -708,8 +738,10 @@ private class PhotoGlSession(
         isP3: Int,
         toOkLab: Int
     ) {
+        validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
+        checkGlError("FBO bind and viewport ${w}x${h}")
         GLES20.glUseProgram(colorConvProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -734,8 +766,10 @@ private class PhotoGlSession(
         val mixL = (if (iso <= 120) 0.22f else 0.45f) + nightFactor * 0.12f
         val mixC = 0.42f + nightFactor * 0.10f
 
+        validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
+        checkGlError("FBO bind and viewport ${w}x${h}")
         GLES20.glUseProgram(wienerProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -748,8 +782,10 @@ private class PhotoGlSession(
     }
 
     private fun runGaussReduce2D(srcTex: Int, dstFbo: Int, w: Int, h: Int) {
+        validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
+        checkGlError("FBO bind and viewport ${w}x${h}")
         GLES20.glUseProgram(gaussProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
@@ -765,8 +801,10 @@ private class PhotoGlSession(
         dstFbo: Int,
         vivid: Boolean
     ) {
+        validateGlDimensions(dstW, dstH, "final render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, dstW, dstH)
+        checkGlError("final FBO bind and viewport ${dstW}x${dstH}")
         GLES20.glUseProgram(finalGradeProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g0Tex)
@@ -793,36 +831,52 @@ private class PhotoGlSession(
     }
 
     private fun readBackBitmap(fbo: Int, w: Int, h: Int): Bitmap {
+        validateGlDimensions(w, h, "readback")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
         val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
         check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
             "Output framebuffer incomplete: 0x${Integer.toHexString(status)}"
         }
+        checkGlError("output FBO bind and completeness check")
+
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
+        checkGlError("readback pack state")
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(out)
-        val rowsPerRead = min(128, h)
-        val byteCount = (w.toLong() * rowsPerRead.toLong() * 4L)
-        require(byteCount <= Int.MAX_VALUE) { "Readback stripe exceeds buffer limit" }
-        val buf = ByteBuffer.allocateDirect(byteCount.toInt()).order(ByteOrder.nativeOrder())
-        var y = 0
+        val capacityLong = w.toLong() * 128L * 4L
+        require(capacityLong in 1..Int.MAX_VALUE.toLong()) { "Readback chunk exceeds buffer limit" }
+        val chunkBuffer = ByteBuffer.allocateDirect(capacityLong.toInt()).order(ByteOrder.nativeOrder())
+        var row = 0
         try {
-            while (y < h) {
-                val rows = min(rowsPerRead, h - y)
-                buf.clear()
-                GLES30.glReadPixels(0, y, w, rows, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+            while (row < h) {
+                val chunkHeight = minOf(128, h - row)
+                if (w <= 0 || chunkHeight <= 0) break
+                val glY = h - row - chunkHeight
+                require(glY >= 0) {
+                    "Invalid glY=$glY (height=$h, row=$row, chunkHeight=$chunkHeight)"
+                }
+                require(row >= 0 && row + chunkHeight <= h) {
+                    "Invalid readback chunk (height=$h, row=$row, chunkHeight=$chunkHeight)"
+                }
+                chunkBuffer.clear()
+                chunkBuffer.limit(w * chunkHeight * 4)
+                GLES30.glReadPixels(0, glY, w, chunkHeight, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, chunkBuffer)
                 val glError = GLES30.glGetError()
                 check(glError == GLES30.GL_NO_ERROR) {
-                    "glReadPixels failed: 0x${Integer.toHexString(glError)} at row $y"
+                    "glReadPixels failed: 0x${Integer.toHexString(glError)} at row $row (glY=$glY)"
                 }
-                buf.position(0)
-                val stripe = Bitmap.createBitmap(w, rows, Bitmap.Config.ARGB_8888)
+                chunkBuffer.position(0)
+                val stripe = Bitmap.createBitmap(w, chunkHeight, Bitmap.Config.ARGB_8888)
                 try {
-                    stripe.copyPixelsFromBuffer(buf)
-                    canvas.drawBitmap(stripe, 0f, y.toFloat(), null)
+                    stripe.copyPixelsFromBuffer(chunkBuffer)
+                    canvas.drawBitmap(stripe, 0f, row.toFloat(), null)
                 } finally {
                     stripe.recycle()
                 }
-                y += rows
+                row += chunkHeight
             }
         } catch (t: Throwable) {
             out.recycle()
@@ -845,6 +899,41 @@ private class PhotoGlSession(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(texLoc)
+        checkGlError("shader draw pass")
+    }
+
+    private fun queryGlLimits() {
+        val textureLimit = IntArray(1)
+        val viewportLimits = IntArray(2)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, textureLimit, 0)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_VIEWPORT_DIMS, viewportLimits, 0)
+        checkGlError("query GL dimension limits")
+        maxTextureSize = textureLimit[0]
+        maxViewportWidth = viewportLimits[0]
+        maxViewportHeight = viewportLimits[1]
+        check(maxTextureSize > 0 && maxViewportWidth > 0 && maxViewportHeight > 0) {
+            "Invalid GL limits: texture=$maxTextureSize viewport=${maxViewportWidth}x${maxViewportHeight}"
+        }
+    }
+
+    private fun validateGlDimensions(w: Int, h: Int, stage: String) {
+        require(w > 0 && h > 0) { "$stage dimensions must be positive: ${w}x${h}" }
+        require(w <= maxTextureSize && h <= maxTextureSize &&
+            w <= maxViewportWidth && h <= maxViewportHeight) {
+            "$stage dimensions ${w}x${h} exceed GL limits: texture=$maxTextureSize viewport=${maxViewportWidth}x${maxViewportHeight}"
+        }
+    }
+
+    private fun checkGlError(stage: String) {
+        val errors = ArrayList<Int>()
+        while (true) {
+            val error = GLES30.glGetError()
+            if (error == GLES30.GL_NO_ERROR) break
+            errors.add(error)
+        }
+        check(errors.isEmpty()) {
+            "$stage GL error(s): ${errors.joinToString { "0x" + Integer.toHexString(it) }}"
+        }
     }
 
     private fun initEgl() {
