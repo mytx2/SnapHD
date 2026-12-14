@@ -466,8 +466,9 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 ### 14.8 CI verification and deeper CFR/timestamp audit — 2026-12-14
 
 **CI re-verification [VERIFIED]**
-- Current main HEAD is `e1a94b65e282c5a10ebb6ec5538bc7b201bfa6ca`.
-- Workflow run 108, ID `49262050141`, on that exact HEAD completed with conclusion `success`.
+- Workflow run 108, ID `49262050141`, on code/documentation parent commit `e1a94b65e282c5a10ebb6ec5538bc7b201bfa6ca` completed with conclusion `success`.
+- This audit was then committed as `383faa565c85143a8010a6c47208f872bb01d307` (current main HEAD at the time of this update); the commit changes documentation only, not application source.
+- The resulting workflow run 109, ID `49284649662`, was observed `in_progress` at 2026-12-14 12:19 UTC; do not claim its result until checked.
 - The single `build` job succeeded; checkout, JDK 17, Gradle setup, Debug APK build, and APK upload all completed successfully.
 - Artifact `SnapHD-v3.1`, ID `16739145719`, size 2,172,156 bytes, SHA-256 `e3bcfd79265c60613630c332e7d2e45b8f75552d0f7347ecb945a3bef10773a7`, expires 2027-03-14.
 - This is a documentation-only commit relative to the previously successful code baseline. CI success still does not prove device runtime or Snapchat recipient quality.
