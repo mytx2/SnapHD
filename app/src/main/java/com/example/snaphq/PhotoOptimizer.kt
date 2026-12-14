@@ -857,10 +857,9 @@ private class PhotoGlSession(
         GLES20.glGetProgramiv(program, GLES20.GL_ACTIVE_UNIFORMS, count, 0)
         val active = HashMap<String, Int>()
         for (index in 0 until count[0]) {
-            val length = IntArray(1)
             val size = IntArray(1)
             val type = IntArray(1)
-            val name = GLES20.glGetActiveUniform(program, index, 256, length, 0, size, 0, type, 0)
+            val name = GLES20.glGetActiveUniform(program, index, size, 0, type, 0)
             active[name.removeSuffix("[0]")] = type[0]
         }
         for ((name, expectedType) in expected) {
