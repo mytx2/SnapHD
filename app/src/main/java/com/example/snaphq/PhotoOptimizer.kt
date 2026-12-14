@@ -101,6 +101,35 @@ object PhotoOptimizer {
         } ?: ExifInterface.ORIENTATION_NORMAL
     } catch (_: Exception) { ExifInterface.ORIENTATION_NORMAL }
 
+    /**
+     * GLUtils.texImage2D only accepts the bitmap formats supported by the Android GL bridge.
+     * Normalize all decoder outputs before they can reach the upload path.
+     */
+    private fun ensureArgb8888(bmp: Bitmap): Bitmap {
+        if (bmp.config == Bitmap.Config.ARGB_8888) return bmp
+
+        // Read/retain the HDR metadata before copying or recycling the source bitmap.
+        val gainMap = if (Build.VERSION.SDK_INT >= 34) {
+            try { bmp.gainmap } catch (t: Throwable) {
+                android.util.Log.w("SnapHD", "Unable to read source GainMap before ARGB_8888 conversion", t)
+                null
+            }
+        } else null
+
+        val safe = bmp.copy(Bitmap.Config.ARGB_8888, false)
+            ?: throw IllegalStateException("تعذر تحويل الصورة إلى ARGB_8888")
+
+        if (gainMap != null && Build.VERSION.SDK_INT >= 34) {
+            try {
+                safe.gainmap = gainMap
+            } catch (t: Throwable) {
+                android.util.Log.w("SnapHD", "GainMap could not be attached to the ARGB_8888 copy; SDR processing will continue", t)
+            }
+        }
+        if (!bmp.isRecycled) bmp.recycle()
+        return safe
+    }
+
     private fun computeSceneStats(
         context: Context, uri: Uri, width: Int, height: Int, iso: Int
     ): SceneStats {
@@ -110,9 +139,10 @@ object PhotoOptimizer {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val proxy = try {
+        val decodedProxy = try {
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
         } catch (_: Exception) { null } ?: return SceneStats(iso = iso)
+        val proxy = ensureArgb8888(decodedProxy)
         try {
             val values = FloatArray(proxy.width * proxy.height)
             var sum = 0.0
@@ -168,9 +198,10 @@ object PhotoOptimizer {
                 val right = (core.right + TILE_APRON).coerceAtMost(width)
                 val bottom = (core.bottom + TILE_APRON).coerceAtMost(height)
                 val region = android.graphics.Rect(left, top, right, bottom)
-                val tile = decoder.decodeRegion(region, BitmapFactory.Options().apply {
+                val decodedTile = decoder.decodeRegion(region, BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }) ?: throw IllegalStateException("تعذر فك جزء من الصورة")
+                val tile = ensureArgb8888(decodedTile)
                 var processed: Bitmap? = null
                 try {
                     val tileP3 = Build.VERSION.SDK_INT >= 26 && tile.colorSpace?.isWideGamut == true
@@ -278,6 +309,7 @@ object PhotoOptimizer {
             val src = ImageDecoder.createSource(context.contentResolver, uri)
             val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM)
                 decoder.isMutableRequired = false
                 val cs = info.colorSpace
                 if (cs == p3Space) {
@@ -289,13 +321,7 @@ object PhotoOptimizer {
             }
             val hasGainMap = safelyHasGainMap(bmp)
             if (hasGainMap) android.util.Log.d("SnapHD", "GainMap present; retaining safe SDR highlight shoulder for JPEG export")
-            val finalBmp = if (bmp.config != Bitmap.Config.ARGB_8888) {
-                val converted = bmp.copy(Bitmap.Config.ARGB_8888, false)
-                bmp.recycle()
-                converted
-            } else {
-                bmp
-            }
+            val finalBmp = ensureArgb8888(bmp)
             return DecodedPhoto(finalBmp, isP3)
         } else {
             val orientation = try {
@@ -316,7 +342,7 @@ object PhotoOptimizer {
             } ?: throw IllegalStateException("تعذر قراءة الصورة")
             val rotated = applyExifOrientation(raw, orientation)
             if (rotated !== raw) raw.recycle()
-            return DecodedPhoto(rotated, false)
+            return DecodedPhoto(ensureArgb8888(rotated), false)
         }
     }
 
