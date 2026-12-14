@@ -215,7 +215,9 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Throwable) {
                     failedCount++
                     if (firstFailure == null) {
-                        firstFailure = "${e.javaClass.simpleName} - ${e.message}"
+                        val loc = e.stackTrace.firstOrNull { it.className.contains("snaphq") }
+                            ?.let { " (${it.fileName}:${it.lineNumber})" } ?: ""
+                        firstFailure = "${e.javaClass.simpleName} - ${e.message}${loc}"
                     }
                     android.util.Log.e("SnapHD", "Optimization failed for $uri", e)
                 }
