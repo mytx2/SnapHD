@@ -3,6 +3,7 @@ package com.example.snaphq
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
@@ -18,13 +19,13 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.opengl.GLES30
-import android.opengl.GLUtils
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.min
@@ -629,6 +630,43 @@ private class PhotoGlSession(
         return FboSlot(tex, fbo)
     }
 
+    /**
+     * Uploads any Android bitmap format through a known software ARGB_8888 pixel buffer.
+     * This intentionally avoids GLUtils, whose native bitmap-format bridge rejects some
+     * HDR, alpha-only, and hardware bitmap configurations.
+     */
+    private fun uploadBitmapToRgba8Texture(textureId: Int, src: Bitmap) {
+        val safeBmp = if (src.config == Bitmap.Config.ARGB_8888 && !src.config.equals(Bitmap.Config.HARDWARE)) {
+            src
+        } else {
+            val copied = try {
+                src.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (_: Throwable) {
+                null
+            }
+            copied ?: Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888).also { target ->
+                Canvas(target).drawBitmap(src, 0f, 0f, null)
+            }
+        }
+        val ownsSafeBitmap = safeBmp !== src
+        try {
+            val w = safeBmp.width
+            val h = safeBmp.height
+            val byteCount = Math.multiplyExact(Math.multiplyExact(w, h), 4)
+            val buffer = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+            safeBmp.copyPixelsToBuffer(buffer)
+            buffer.rewind()
+
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buffer
+            )
+        } finally {
+            if (ownsSafeBitmap && !safeBmp.isRecycled) safeBmp.recycle()
+        }
+    }
+
     private fun uploadSourceSrgb(bitmap: Bitmap): Int {
         val texArr = IntArray(1)
         GLES30.glGenTextures(1, texArr, 0)
@@ -638,7 +676,7 @@ private class PhotoGlSession(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, bitmap, 0)
+        uploadBitmapToRgba8Texture(tex, bitmap)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         return tex
     }
