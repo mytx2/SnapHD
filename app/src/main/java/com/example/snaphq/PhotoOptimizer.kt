@@ -273,6 +273,7 @@ object PhotoOptimizer {
             val srgbSpace = ColorSpace.get(ColorSpace.Named.SRGB)
             var isP3 = false
             val src = ImageDecoder.createSource(context.contentResolver, uri)
+            // ImageDecoder applies EXIF orientation automatically; do not rotate this bitmap again.
             val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM)
@@ -819,7 +820,7 @@ private class PhotoGlSession(
             while (row < h) {
                 val chunkHeight = minOf(128, h - row)
                 if (w <= 0 || chunkHeight <= 0) break
-                val glY = h - row - chunkHeight
+                val glY = row
                 require(glY >= 0) {
                     "Invalid glY=$glY (height=$h, row=$row, chunkHeight=$chunkHeight)"
                 }
@@ -833,8 +834,8 @@ private class PhotoGlSession(
                 check(glError == GLES30.GL_NO_ERROR) {
                     "glReadPixels failed: 0x${Integer.toHexString(glError)} at row $row (glY=$glY)"
                 }
-                // glReadPixels returns rows in GL bottom-to-top order.
-                // Map every row directly into the unrotated sensor bitmap.
+                // The fullscreen quad preserves the uploaded top-origin row order.
+                // Copy each readback row directly to the same bitmap Y coordinate.
                 for (rowInChunk in 0 until chunkHeight) {
                     val bitmapY = glReadbackBitmapY(h, glY, rowInChunk)
                     val byteRowOffset = rowInChunk * w * 4
@@ -1434,10 +1435,10 @@ void main() {
 """.trimIndent()
 
 
-/** Converts a GL readback row into the top-origin raw bitmap row. */
+/** FBO row coordinates already match the uploaded top-origin bitmap rows. */
 internal fun glReadbackBitmapY(fboHeight: Int, glY: Int, rowInChunk: Int): Int {
     require(fboHeight > 0 && glY >= 0 && rowInChunk >= 0 && glY + rowInChunk < fboHeight)
-    return fboHeight - 1 - (glY + rowInChunk)
+    return glY + rowInChunk
 }
 
 /** Maps raw sensor pixel coordinates to the destination after EXIF 90/270 rotation. */
