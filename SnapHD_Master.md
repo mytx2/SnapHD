@@ -633,3 +633,29 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 **Interpretation**
 - This is an isolated source-code change, not a visual-quality conclusion. Compare its recipient-side output against the frozen pre-takeover #104 APK and the earlier 0.24 build using the same source clip and Snapchat route.
 - If this build improves detail but still differs from the pre-takeover result, the remaining likely difference is the FPS/hold-blend path; test that independently rather than combining further color changes.
+
+
+### 14.15 Experiment 03 — neutralize green bias and reduce vibrancy — 2026-12-14
+
+**Owner's visual verification of Build #121**
+- Owner confirms source-FPS preservation restored clean, fluid motion during the opening camera pan (00:00.0–00:02.5). Decision: retain the source-cadence policy permanently.
+- Owner confirms restoring micro-contrast from 0.24 to 0.48 reintroduced wall mottling, ringing/pixelation on white Arabic bag text, over-etched leaves, and waxy/clumped kitten fur. Decision: return active micro-contrast to 0.24.
+
+**Implemented isolated color experiment**
+- Starting point: experimental branch containing Build #121 source-cadence policy.
+- Active micro-contrast: 0.24.
+- Active vibrancy: 0.45 (down from 0.62).
+- Removed the +0.10 Gaussian hue-gain peak centered at 145°; the green-region gain is now neutral with respect to that peak. Other hue shaping terms remain unchanged.
+- Tone curve, highlight protection, Wiener filter, pyramid, encoder, and source-FPS policy are unchanged.
+- This build intentionally does NOT decouple the Wiener filter. That is a separate next experiment, to avoid mixing the spatial-denoising variable with the color-neutralization test.
+
+**Code**
+- Branch: `experiment/color-neutralization-stage1`
+- Code commit: `bddbc7631ca7c7f5c057059cc276226b60fdf092`
+- Changed file: `app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt`
+- CI status: not yet verified at the time of this entry.
+
+**Evaluation gate**
+- Compare against Build #121 using the exact same source clip, Vivid preset, export route, Snapchat route, and recipient-saved output.
+- Inspect green leaf hue/saturation, white fur neutrality, bag text edges, wall texture, and motion independently.
+- If color improves but fur remains waxy, isolate Wiener luma/chroma separation in a subsequent build. Do not change the tone curve or highlight protection.
