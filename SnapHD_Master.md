@@ -461,3 +461,31 @@ File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc7
 4. Implement one isolated fix at a time on a feature branch; compile with CI; run same source assets; then compare recipient-side results. Keep baseline and experimental APKs separately.
 5. Do not treat 720p/6Mbps/GOP, 2.4MB image size, or model-proposed shader values as Snapchat limits until measured.
 6. Keep this master file updated with raw evidence locations, source commit, test outcome, and rollback commit at every milestone.
+
+
+### 14.8 CI verification and deeper CFR/timestamp audit — 2026-12-14
+
+**CI re-verification [VERIFIED]**
+- Current main HEAD is `e1a94b65e282c5a10ebb6ec5538bc7b201bfa6ca`.
+- Workflow run 108, ID `49262050141`, on that exact HEAD completed with conclusion `success`.
+- The single `build` job succeeded; checkout, JDK 17, Gradle setup, Debug APK build, and APK upload all completed successfully.
+- Artifact `SnapHD-v3.1`, ID `16739145719`, size 2,172,156 bytes, SHA-256 `e3bcfd79265c60613630c332e7d2e45b8f75552d0f7347ecb945a3bef10773a7`, expires 2027-03-14.
+- This is a documentation-only commit relative to the previously successful code baseline. CI success still does not prove device runtime or Snapchat recipient quality.
+
+**Additional source audit — timing path [CODE-VERIFIED]**
+- `StreamScan` (lines 137-196) reads extractor sample PTS deltas, selects the median delta as `stepUs`, computes `srcFps = 1,000,000 / stepUs`, and calls a grid clean when at least 85% of deltas are within ±15% of that median. This is a coarse regularity classifier, not a full timestamp-grid reconstruction.
+- For a clean 50fps stream, median `stepUs` is about 20,000us. `FrameGrid2to1.map()` outputs `slot * 2 * stepUs`, so output PTS spacing is about 40,000us (25fps), while the encoder is configured with nominal `KEY_FRAME_RATE = 30`. This confirms a nominal-vs-actual cadence mismatch in this branch.
+- For a clean 60fps stream, the same mapping yields about 33,333us, which is consistent with 30fps.
+- For sources below 50fps, `resolveAdaptiveFps()` immediately selects 30fps and skips the temporal probe. Therefore the blend flag remains false on this path. A 48fps source is sampled/dropped into a 30fps CFR grid without the motion-aware hold/blend path.
+- For streams classified non-clean, the current selector forces 60fps. The generic `handleDecodedFrame()` maps decoded frames to a CFR output slot using nearest-slot rounding and emits the current texture for any newly reached slots. Depending on source cadence/gaps, this can drop source frames or repeat the current decoded frame; it is not a timestamp-aware motion interpolator.
+- Even when the temporal probe enables blending, `FrameGrid2to1` remains a fixed 2:1 mapper based on median `stepUs`; it does not solve non-60-to-30 rational cadence conversion such as 50-to-30.
+- The temporal probe's `luma` value controls whether blending is enabled (`luma >= 0.18`). Its sampling shader/channel semantics still need inspection before interpreting that metric as true luminance.
+- Encoder `KEY_FRAME_RATE` is set to `outFps`, but EGL presentation timestamps are supplied by the app via `eglPresentationTimeANDROID`; actual encoded cadence must be judged from output sample PTS, not the nominal MediaFormat field.
+- Audio timestamp handling remains structurally consistent on static inspection: source audio PTS is compared relative to `timeBaseUs`, and the same base is subtracted once when muxing. However, video PTS are generated from the EGL output grid while audio base is initialized from the first SurfaceTexture timestamp. A/V sync therefore remains a runtime measurement requirement, especially for trimmed/nonzero-start inputs and the 2:1 path.
+
+**Engineering decision**
+- Do not change the 50fps threshold or simply replace 2:1 mapping with a different integer ratio.
+- Next design should use a rational output-time scheduler: define a monotonic output CFR timeline at exactly 30 or 60 fps, map each source frame by timestamp to the nearest/appropriate output interval, and make frame selection/blending policy explicit for 24/25/30/48/50/59.94/60fps plus VFR gaps.
+- Add deterministic synthetic timestamp tests for monotonicity, exact duration, output frame count, duplicate/drop decisions, and audio offset before device-side tests.
+- Runtime validation should extract encoded MP4 sample PTS and compare cadence, duration, frame count, and A/V offset. Then run same-file Snapchat A/B and inspect the receiver-side saved media.
+- No source code was changed in this audit; the last known-good code/APK baseline remains untouched.
