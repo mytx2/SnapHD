@@ -375,3 +375,89 @@ Use these labels consistently in future entries:
 
 ### 13.6 Current preservation decision
 **Decision:** No advanced file is to be deleted or considered wasted. Preserve `PassGraph.kt`, `FboAliasPlan.kt`, `VoShaders.kt`, and `QualcommEncoderConfig.kt` as experimental subsystems with distinct responsibilities. The next engineering task is interface and runtime validation, not a wholesale merge.
+
+---
+
+## 14. Previous-lead handover reconciliation + current-source corrections (2026-12-14)
+
+**Handover received:** Full engineering handover from previous lead (Gemini), supplied by project owner. Retain it as historical context and claims to reconcile, not as current source truth.
+
+### 14.1 Project intent and operating constraints reaffirmed
+- Primary outcome remains actual Snapchat recipient-side result for Streaks; video is the priority, still images remain in scope.
+- Desired visual order: artifact-free output first; natural but lively color; clean micro-detail; stable temporal cadence; file size is secondary to delivered quality and compatibility.
+- Target device: Samsung Galaxy S26 Ultra. Owner has no PC; editing/build/release must be possible from phone using GitHub Actions.
+- Do not root the phone or modify Snapchat. Research unusual approaches if useful, but do not perform account/security-risk actions.
+- Owner explicitly grants the technical lead authority to drive the project and make ordinary project/code/repository decisions without routine approval. This does not authorize destructive device/account actions or override no-root/no-Snapchat-modification constraints.
+- Simple app UX remains one media picker, multi-select, two presets (NATURAL, SNAPHD_VIVID), then handoff/share.
+
+### 14.2 Historical handover claims — preserve but do not overstate
+- Previous lead reports early modified-client / bypass ideas were abandoned due to account risk and expected server-side processing.
+- Previous lead reports 4K output was visually worse than pre-scaled 1080-class output; Samsung Log and warm cinematic looks were rejected as artificial; C++/JNI was abandoned in favor of Kotlin + GLSL.
+- Previous lead reports a PSNR/SSIM-oriented flatter v9 look was visually rejected and a more perceptual v10 direction was preferred.
+- Five still-image pairs reportedly exposed severe artifacts in an earlier PhotoOptimizer version: blue/cyan night-sky shift, yellow/green neutral objects, dark halos, clipped highlights, and crunchy foliage. Owner-reported visual observation; original image pairs and outputs are still needed to reproduce.
+- Proposed image architecture included explicit linear-light color management, scene-adaptive luminance statistics, edge-aware detail enhancement, Ultra HDR gainmap handling, and lower peak memory for 50MP input.
+- Previous lead says GPT stage-1 math/research was ready and DeepSeek stage-2 review was pending, with Claude intended as final code integrator. Raw GPT/DeepSeek reports are not present in this conversation/repository audit; do not claim to have reviewed them. Reconcile them if supplied later.
+
+### 14.3 Claims that remain hypotheses, not project facts
+- Snapchat's supposed Streak/Memories ceiling of approximately 720p60, ~6 Mbps, and 0.5-second GOP is an engineering estimate from prior work, not an official specification or reproducible measurement retained in the repo.
+- The claimed image size threshold of 1.8–2.4 MB that supposedly avoids additional resizing/compression is unproven.
+- VFR causes Snapchat stutter and CFR fixes it is too broad as a universal claim. CFR may improve predictability, but cadence conversion can itself drop/duplicate frames; only recipient-side A/B establishes benefit.
+- All uploads are re-encoded server-side is a plausible prior understanding, but exact behavior may vary by route/media type/app version. Actual recipient-side file remains ground truth.
+- Do not carry forward historical 22 Mbps / OKLab 0.34 / micro-contrast 0.36 settings as current code values without checking the source commit.
+
+### 14.4 Current repository and CI state — verified 2026-12-14
+- Current main HEAD: 15bef17209015700546949a8c79228b35a6441d4 (docs: assess advanced video components for reuse).
+- Code itself was last changed at 0ed4543e56a75ea4b7c5f073877928f99d4693fe (Update PhotoOptimizer.kt, 2026-12-13 17:51:55 UTC); commits after it are documentation-only.
+- Active workflow path is .github/workflows/main.yml. It uses JDK 17, Gradle 8.7, runs gradle assembleDebug --no-daemon, and uploads artifact SnapHD-v3.1.
+- Expected .github/workflows/build-apk.yml path is not present on current main (fetch returned 404). Do not confuse it with similarly named files outside .github/workflows.
+- Latest run 107, ID 49261383727, on current HEAD 15bef172: completed success. Job build and all steps succeeded, including Build Debug APK and Upload APK.
+- Artifact SnapHD-v3.1 exists for that run, size 2,172,160 bytes, SHA-256 8497e644f9ca997d7f427b15fbf5e3d880d61fd162d08b3ad235c65690f116d9, expires 2027-03-14.
+- Earlier failure run 102 (49127611623) was a Kotlin compile failure in PhotoOptimizer.kt:108: unresolved reference isHighDynamicRange. This is historical and subsequently resolved: runs 103/104 and current 107 succeeded. Current branch is not build-broken.
+- Non-blocking CI warning: Android Gradle Plugin 8.5.2 was tested up to compileSdk 34 while project compileSdk is 35. This warning did not cause the old failure.
+- Current CI proves compilation/packaging and artifact upload, not device runtime, shader correctness, photo quality, or Snapchat recipient quality.
+
+### 14.5 PhotoOptimizer — current source audit at HEAD
+File: app/src/main/java/com/example/snaphq/PhotoOptimizer.kt, blob fa6a3f94eb59bd299af98836d6643b9ef83c38eb, 979 lines.
+
+**[CODE-VERIFIED]**
+- ImageDecoder decodes to software ARGB_8888; P3 detection compares info.colorSpace with ColorSpace.get(DISPLAY_P3). Non-P3 input is requested in sRGB.
+- Target dimensions are bounded by 1080 short edge / 1920 long edge (without upscaling); a 6120x8160 4:3 50MP image becomes approximately 1080x1440, not 1080x1920.
+- The source bitmap is recycled in optimize() finally only after PhotoGlSession.execute() returns. It remains live through all GPU passes, not just texture upload.
+- execute() uploads the source, then allocates a temporary horizontal-resize FBO at dstW x srcH, followed by full-resolution work FBOs. For 6120x8160 -> 1080x1440, the first temporary RGBA16F surface is 1080x8160 (about 70.5 MB decimal before driver overhead). The decoded ARGB_8888 bitmap is about 199 MB decimal. Peak memory pressure deserves a dedicated 50MP test and redesign.
+- Current Vivid still path uses a 3-level luminance pyramid and reconstructs b0, b1, and b2; the coarse b2 contribution is still present. Shader has luminance masks and bounded detail deltas, but no explicit edge-stopping term in remapBand() proving the previous halo mechanism has been eliminated.
+- Current code does not access Bitmap.getGainmap() or otherwise explicitly process Android Ultra HDR gainmaps. Ultra HDR gainmap support is not implemented in this file.
+- allocFbo() silently replaces an incomplete RGBA16F texture with RGBA8, without a second completeness check or explicit mode flag. This may silently reduce precision / alter shader assumptions. Needs runtime validation and a deliberate fallback contract.
+- JPEG quality is attempted at 95, 93, 91, 89. The function returns the last encoded bytes even if they still exceed the 2.4 MB soft budget; that budget is not guaranteed.
+- Validate channel ordering, color-space tagging, and output metadata with fixtures; successful compilation alone does not establish readback correctness.
+
+**Important correction to prior audit wording:** mere presence of GL_SRGB8_ALPHA8 in GLUtils.texImage2D(..., internalformat, bitmap, ...) is not by itself proof of a bug. Android's official GLUtils reference says this overload calls glTexImage2D() with the supplied arguments; OpenGL sRGB internal formats are designed to decode sRGB texture samples to linear values. Therefore the previous lead's claim that GLUtils necessarily substitutes GL_RGBA and causes double gamma is unverified and may be incorrect. Do not replace this with GL_RGBA8 plus a manual EOTF unless exact Adreno behavior, bitmap color encoding, shader domain, and upload/readback path have been validated together. Current shader appears to rely on the sRGB texture's automatic decode before linear-light Lanczos and color conversion; changing only the internal format would break that assumption.
+- Primary reference: Android Developers GLUtils.texImage2D internalformat overload, https://developer.android.com/reference/android/opengl/GLUtils.html
+- Primary reference: Android Developers ImageDecoder.setTargetColorSpace, https://developer.android.com/reference/android/graphics/ImageDecoder.html
+
+### 14.6 VideoOptimizer — current source values and cadence audit
+File: app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt, blob a34ffc769e195b297513ea4e2852377ed9627999, 3402 lines.
+
+**[CODE-VERIFIED] Actual current output settings**
+- resolveAdaptiveFps() selects 30 or 60 fps using stream scan and, in some cases, a temporal probe.
+- Actual configured bitrate is 9,500,000 bps for 60fps and 7,500,000 bps for 30fps. It is not 22 Mbps in the current source.
+- FpsAuto.TARGET_BPS is 5.8 Mbps and is an internal selection heuristic; it is not the actual encoder bitrate.
+- Current active Vivid uniforms include cgMicroLoc = 0.48f, cgVibLoc = 0.62f, and cgShadowLoc = 0.18f. These do not match the previous handover's stated 0.36 / 0.34 values.
+- Active encoder path enumerates hardware encoders, prefers Qualcomm-like names, tries AVC before HEVC, configures its own MediaFormat, and falls back to AVC. QualcommEncoderConfig.kt remains unconnected to this path.
+- Encoder output format is logged when MediaCodec reports INFO_OUTPUT_FORMAT_CHANGED; runtime logs and extracted MP4 metadata are required to know actual codec/profile/level/bitrate/color tags.
+
+**[CODE-VERIFIED] Cadence concern requiring controlled fix/test**
+- FrameGrid2to1 maps each pair of source frames to one output frame with output PTS spacing of 2 * stepUs.
+- It is enabled when output is 30fps and stats.srcFps >= 50.0 && stats.gridClean.
+- At exactly 50fps, that 2:1 mapping yields approximately 25fps timestamps (40ms spacing), not 30fps (33.333ms). At 60fps it yields the intended ~30fps cadence. This is an arithmetic mismatch for clean sources near 50fps if adaptive decision selects 30.
+- Sources below 50fps are immediately assigned 30fps before temporal probe. They do not enter FrameGrid2to1 and useDropBlend is not enabled there; handleDecodedFrame() emits CFR slots by holding the latest decoded frame. Thus a 48fps source does not use motion blending in current code.
+- useDropBlend branch in runDecodeLoop() is only used when a FrameGrid2to1 instance exists. Changing the threshold alone (e.g. 50 -> 45) would not solve 48fps cadence; it requires a rational resampler / explicit timestamp scheduler and matching blending policy. Do not make a one-line threshold change.
+- For irregular/VFR sources, gridClean == false currently selects 60fps; generic timestamp-slot path may repeat or skip source frames depending on source timing. Output CFR timestamp policy needs measured cadence validation.
+- These are source-level findings; recipient-side impact has not yet been demonstrated.
+
+### 14.7 Next work order after reconciling handover
+1. Keep current successful APK/build as a known-good compilation baseline; do not overwrite it with unreviewed changes.
+2. Finish video timing audit, including 50fps FrameGrid2to1 arithmetic, 48fps behavior, VFR slot repeats/drops, encoder output timestamps, and audio synchronization. Design a rational CFR scheduler before touching thresholds.
+3. Finish PhotoOptimizer correctness audit: sRGB upload/sample semantics, P3 detection/conversion, FBO half-float support/fallback, alpha/channel/readback metadata, halo mechanism, and 50MP peak memory. Preserve the five original failed image fixtures if available.
+4. Implement one isolated fix at a time on a feature branch; compile with CI; run same source assets; then compare recipient-side results. Keep baseline and experimental APKs separately.
+5. Do not treat 720p/6Mbps/GOP, 2.4MB image size, or model-proposed shader values as Snapchat limits until measured.
+6. Keep this master file updated with raw evidence locations, source commit, test outcome, and rollback commit at every milestone.
