@@ -60,9 +60,11 @@ internal object PhotoHdrMath {
         val eh = FloatArray(3)
         for (i in 0..2) {
             val g = gamma[i].takeIf { it.isFinite() }?.coerceIn(0.1f, 4f) ?: 1f
-            val rMin = ratioMin[i].takeIf { it.isFinite() }?.coerceIn(1f / 64f, 64f) ?: 1f
-            val rMaxRaw = ratioMax[i].takeIf { it.isFinite() }?.coerceIn(1f / 64f, 64f) ?: rMin
-            val rMax = maxOf(rMin, rMaxRaw)
+            val rawMin = ratioMin[i].takeIf { it.isFinite() }?.coerceIn(1f / 64f, 64f) ?: 1f
+            val rawMax = ratioMax[i].takeIf { it.isFinite() }?.coerceIn(1f / 64f, 64f) ?: rawMin
+            // Normalize malformed/reversed metadata by ordering the bounded endpoints.
+            val rMin = minOf(rawMin, rawMax)
+            val rMax = maxOf(rawMin, rawMax)
             inv[i] = 1f / g
             lo[i] = kotlin.math.ln(rMin)
             hi[i] = kotlin.math.ln(rMax)
