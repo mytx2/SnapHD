@@ -394,7 +394,7 @@ private class V8FboAliasPlan private constructor(
     }
 }
 
-private class FboPool(private val plan: V8FboAliasPlan) {
+private class FboPool(private val plan: V8FboAliasPlan, private val halfFloatSupported: Boolean) {
     private val n = plan.slotDims.size
     private val tex = IntArray(n)
     private val fbo = IntArray(n)
@@ -414,8 +414,8 @@ private class FboPool(private val plan: V8FboAliasPlan) {
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0,
-                GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
+                GLES30.GL_TEXTURE_2D, 0, if (halfFloatSupported) GLES30.GL_RGBA16F else GLES30.GL_RGBA8, w, h, 0,
+                GLES30.GL_RGBA, if (halfFloatSupported) GLES30.GL_HALF_FLOAT else GLES30.GL_UNSIGNED_BYTE, null
             )
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[s])
             GLES30.glFramebufferTexture2D(
@@ -1847,6 +1847,40 @@ private class StereoAacTranscoder(
     }
 }
 
+private val ADAPTIVE_VIDEO_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vTexCoord; out vec4 fragColor;
+uniform sampler2D uCurrent,uHistory,uStats;
+uniform int uStage,uHistoryValid;
+uniform float uDt,uVivid;
+uniform vec2 uTexel;
+const vec3 Y709=vec3(.2126,.7152,.0722);
+float lum(vec3 c){return dot(max(c,vec3(0.0)),Y709);}
+float hash12(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+void main(){
+ vec2 uv=clamp(vTexCoord,vec2(0.0),vec2(1.0));vec3 c=max(texture(uCurrent,uv).rgb,vec3(0.0));
+ vec4 st=texelFetch(uStats,ivec2(0),0);float avgY=clamp(st.r,0.0,1.0),motion=clamp(st.g,0.0,1.0),pan=clamp(st.b,0.0,1.0);
+ if(uStage==4){
+  vec2 q[16];q[0]=vec2(.125,.125);q[1]=vec2(.375,.125);q[2]=vec2(.625,.125);q[3]=vec2(.875,.125);
+  q[4]=vec2(.125,.375);q[5]=vec2(.375,.375);q[6]=vec2(.625,.375);q[7]=vec2(.875,.375);
+  q[8]=vec2(.125,.625);q[9]=vec2(.375,.625);q[10]=vec2(.625,.625);q[11]=vec2(.875,.625);
+  q[12]=vec2(.125,.875);q[13]=vec2(.375,.875);q[14]=vec2(.625,.875);q[15]=vec2(.875,.875);
+  float y=0.0,m=0.0;for(int i=0;i<16;i++){vec3 a=texture(uCurrent,q[i]).rgb;y+=lum(a);if(uHistoryValid==1)m+=abs(lum(a)-lum(texture(uHistory,q[i]).rgb));}
+  y/=16.0;m/=16.0;if(uHistoryValid==0){fragColor=vec4(y,0.0,0.0,1.0);return;}float a=1.0-exp(-clamp(uDt,1.0/120.0,1.0/15.0)*3.0);
+  fragColor=vec4(mix(st.r,y,a),mix(st.g,clamp(m/.075,0.0,1.0),a),mix(st.b,smoothstep(.035,.095,m),a),1.0);return;
+ }
+ if(uStage==0){vec3 b=textureLod(uCurrent,uv,2.0).rgb;float y=lum(c),yb=lum(b);float f=(1.0-smoothstep(.012,.055,abs(y-yb)))*(1.0-smoothstep(.08,.42,y));vec3 o=mix(c,vec3(y)+(c-vec3(y))*.38,clamp(f*.62,0.0,.62));fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
+ if(uStage==1){vec3 h=max(texture(uHistory,uv).rgb,vec3(0.0));float mm=clamp(abs(lum(c)-lum(h))*8.0+motion*.55,0.0,1.0);float w=(uHistoryValid==1)?(.76*(1.0-smoothstep(.08,.62,mm))*(1.0-pan)):0.0;h=clamp(h,max(c-vec3(.045),vec3(0.0)),c+vec3(.045));vec3 b=mix(c,h,w),r=c-b;fragColor=vec4(max(b+r*mix(.78,.96,smoothstep(.008,.055,length(r))),vec3(0.0)),1.0);return;}
+ if(uStage==2){vec3 n=texture(uCurrent,uv+vec2(uTexel.x,0.0)).rgb,s=texture(uCurrent,uv-vec2(uTexel.x,0.0)).rgb,e=texture(uCurrent,uv+vec2(0.0,uTexel.y)).rgb,w=texture(uCurrent,uv-vec2(0.0,uTexel.y)).rgb;float d=lum(c)-(lum(n)+lum(s)+lum(e)+lum(w))*.25;float g=smoothstep(.16,.38,avgY)*(1.0-smoothstep(.22,.72,max(motion,pan)))*uVivid;vec3 o=c+vec3(d/(1.0+abs(d)/.035)*.12*g)+(c-(n+s+e+w)*.25)*.08;fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
+ if(uStage==5){fragColor=vec4(c,1.0);return;}
+ float y=max(lum(c),1e-5),toe=.012+.988*(y/(y+.055));vec3 o=c*(toe/y);float mx=max(o.r,max(o.g,o.b));
+ if(mx>.72){float t=mx-.72,roll=.72+.28*(t/(t+.28)),white=clamp((mx-.88)/.45,0.0,1.0);o=mix(o,vec3(mx),white*.65)*(roll/max(mx,1e-5));}
+ float d=(hash12(floor(gl_FragCoord.xy))-.5)/1023.0;fragColor=vec4(clamp(max(o+vec3(d),vec3(0.0)),0.0,1.0),1.0);
+}
+""".trimIndent()
+
 private class TranscodeSession(
     private val context: Context,
     private val sourceUri: Uri,
@@ -1940,6 +1974,20 @@ private class TranscodeSession(
     private var pyrReconProgram = 0
     private var clarityGradeProgram = 0
     private var temporalSsimProgram = 0
+    private var adaptiveProgram = 0
+    private var adaptivePosLoc = 0
+    private var adaptiveTexLoc = 0
+    private var adaptiveCurrentLoc = 0
+    private var adaptiveHistoryLoc = 0
+    private var adaptiveStatsLoc = 0
+    private var adaptiveStageLoc = 0
+    private var adaptiveHistoryValidLoc = 0
+    private var adaptiveDtLoc = 0
+    private var adaptiveTexelLoc = 0
+    private var adaptiveVividLoc = 0
+    private var halfFloatRenderable = false
+    private var currentFrameDt = 1f / 30f
+    private var lastSurfaceTimestampNs = 0L
     private var blitProgram = 0
 
     private var oesTextureId = 0
@@ -2723,15 +2771,34 @@ private class TranscodeSession(
         tsGammaLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uVarianceGamma")
         tsValidLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uHistoryValid")
 
+        adaptiveProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, ADAPTIVE_VIDEO_SHADER)
+        adaptivePosLoc = GLES20.glGetAttribLocation(adaptiveProgram, "aPosition")
+        adaptiveTexLoc = GLES20.glGetAttribLocation(adaptiveProgram, "aTextureCoord")
+        adaptiveCurrentLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uCurrent")
+        adaptiveHistoryLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uHistory")
+        adaptiveStatsLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uStats")
+        adaptiveStageLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uStage")
+        adaptiveHistoryValidLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uHistoryValid")
+        adaptiveDtLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uDt")
+        adaptiveTexelLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uTexel")
+        adaptiveVividLoc = GLES20.glGetUniformLocation(adaptiveProgram, "uVivid")
+
         blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_OETF_DITHER_SHADER)
         bPositionLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
         bTexCoordLoc = GLES20.glGetAttribLocation(blitProgram, "aTextureCoord")
         bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
 
+        halfFloatRenderable = (GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: "").contains("EXT_color_buffer_half_float")
         val useWiener = options.colorPreset == ColorPreset.SNAPHD_VIVID
 
         val dims = HashMap<String, IntArray>().apply {
             put("G0", intArrayOf(outWidth, outHeight))
+            put("PA", intArrayOf(outWidth, outHeight))
+            put("PB", intArrayOf(outWidth, outHeight))
+            put("PC", intArrayOf(outWidth, outHeight))
+            put("PD", intArrayOf(outWidth, outHeight))
+            put("stats0", intArrayOf(1, 1))
+            put("stats1", intArrayOf(1, 1))
             if (useWiener) {
                 put("WTmp", intArrayOf(outWidth, outHeight))
                 put("G0W", intArrayOf(outWidth, outHeight))
@@ -2753,50 +2820,24 @@ private class TranscodeSession(
             if (useDropBlend) put("hold", intArrayOf(outWidth, outHeight))
         }
 
-        val passes = if (useWiener) {
-            listOf(
-                AliasPass("cvt", emptyList(), "G0"),
-                AliasPass("wienerH", listOf("G0"), "WTmp"),
-                AliasPass("wienerV", listOf("WTmp", "G0"), "G0W"),
-                AliasPass("g1h", listOf("G0W"), "G1Tmp"),
-                AliasPass("g1v", listOf("G1Tmp"), "G1"),
-                AliasPass("g2h", listOf("G1"), "G2Tmp"),
-                AliasPass("g2v", listOf("G2Tmp"), "G2"),
-                AliasPass("g3h", listOf("G2"), "G3Tmp"),
-                AliasPass("g3v", listOf("G3Tmp"), "G3"),
-                AliasPass("L2", listOf("G2", "G3"), "L2"),
-                AliasPass("L1", listOf("G1", "G2"), "L1"),
-                AliasPass("L0", listOf("G0W", "G1"), "L0"),
-                AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
-                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
-                AliasPass("R0", listOf("L0", "R1"), "work"),
-                AliasPass("post0", listOf("work", "ping0"), "ping1")
-            )
-        } else {
-            listOf(
-                AliasPass("cvt", emptyList(), "G0"),
-                AliasPass("g1h", listOf("G0"), "G1Tmp"),
-                AliasPass("g1v", listOf("G1Tmp"), "G1"),
-                AliasPass("g2h", listOf("G1"), "G2Tmp"),
-                AliasPass("g2v", listOf("G2Tmp"), "G2"),
-                AliasPass("g3h", listOf("G2"), "G3Tmp"),
-                AliasPass("g3v", listOf("G3Tmp"), "G3"),
-                AliasPass("L2", listOf("G2", "G3"), "L2"),
-                AliasPass("L1", listOf("G1", "G2"), "L1"),
-                AliasPass("L0", listOf("G0", "G1"), "L0"),
-                AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
-                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
-                AliasPass("R0", listOf("L0", "R1"), "work"),
-                AliasPass("post0", listOf("work", "ping0"), "ping1")
-            )
-        }
+        val passes = listOf(
+            AliasPass("pre", emptyList(), "G0"),
+            AliasPass("stats", listOf("G0", "ping0", "stats0"), "stats1"),
+            AliasPass("PA", listOf("G0", "stats1"), "PA"),
+            AliasPass("PB", listOf("PA", "ping0", "stats1"), "PB"),
+            AliasPass("PC", listOf("PB", "stats1"), "PC"),
+            AliasPass("PD", listOf("PC"), "PD"),
+            AliasPass("history", listOf("PB"), "ping1")
+        )
         val pinned = HashSet<String>().apply {
             add("ping0")
             add("ping1")
+            add("stats0")
+            add("stats1")
             if (useDropBlend) add("hold")
         }
         val plan = V8FboAliasPlan.build(passes, dims, pinned)
-        fboPool = FboPool(plan).also { it.create() }
+        fboPool = FboPool(plan, halfFloatRenderable).also { it.create() }
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -2916,119 +2957,42 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
+    private fun runAdaptiveStage(pool: FboPool, dst: String, current: String, history: String, stats: String, stage: Int, historyValid: Boolean) {
+        pool.beginWrite(dst)
+        GLES20.glUseProgram(adaptiveProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(current)); GLES20.glUniform1i(adaptiveCurrentLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(history)); GLES20.glUniform1i(adaptiveHistoryLoc, 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(stats)); GLES20.glUniform1i(adaptiveStatsLoc, 2)
+        GLES20.glUniform1i(adaptiveStageLoc, stage); GLES20.glUniform1i(adaptiveHistoryValidLoc, if (historyValid) 1 else 0)
+        GLES20.glUniform1f(adaptiveDtLoc, currentFrameDt.coerceIn(1f / 120f, 1f / 15f))
+        GLES20.glUniform2f(adaptiveTexelLoc, 1f / outWidth.coerceAtLeast(1), 1f / outHeight.coerceAtLeast(1))
+        GLES20.glUniform1f(adaptiveVividLoc, if (options.colorPreset == ColorPreset.SNAPHD_VIVID) 1f else 0f)
+        drawQuad(adaptivePosLoc, adaptiveTexLoc)
+        for (unit in 2 downTo 0) { GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0) }
+    }
+
     private fun drawColorPass(blendWithHold: Boolean = false) {
         val pool = fboPool!!
-        val currPingName = if (pingIdx == 0) "ping0" else "ping1"
-        val prevPingName = if (pingIdx == 0) "ping1" else "ping0"
-
+        val oldHistory = if (pingIdx == 0) "ping0" else "ping1"
+        val newHistory = if (pingIdx == 0) "ping1" else "ping0"
+        val oldStats = if (pingIdx == 0) "stats0" else "stats1"
+        val newStats = if (pingIdx == 0) "stats1" else "stats0"
         runPreSdrTo("G0", blendWithHold)
-
-        if (options.colorPreset == ColorPreset.NATURAL) {
-            GLES20.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            GLES20.glViewport(0, 0, outWidth, outHeight)
-            GLES20.glUseProgram(blitProgram)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G0"))
-            GLES20.glUniform1i(bTexLoc, 0)
-            drawQuad(bPositionLoc, bTexCoordLoc)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-            return
-        }
-
-        runWienerPass(srcName = "G0", origName = "G0", dstName = "WTmp", ax = 1, ay = 0, useLimit = false)
-        runWienerPass(srcName = "WTmp", origName = "G0", dstName = "G0W", ax = 0, ay = 1, useLimit = true)
-
-        runReducePass("G0W", "G1Tmp", 1, 0)
-        runReducePass("G1Tmp", "G1", 0, 1)
-        runReducePass("G1", "G2Tmp", 1, 0)
-        runReducePass("G2Tmp", "G2", 0, 1)
-        runReducePass("G2", "G3Tmp", 1, 0)
-        runReducePass("G3Tmp", "G3", 0, 1)
-
-        runLaplacianPass("G0W", "G1", "L0")
-        runLaplacianPass("G1", "G2", "L1")
-        runLaplacianPass("G2", "G3", "L2")
-
-        pool.beginWrite("R2")
-        GLES20.glUseProgram(pyrReconProgram)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L2"))
-        GLES20.glUniform1i(recLapLoc, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G3"))
-        GLES20.glUniform1i(recCoarseLoc, 1)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L0"))
-        GLES20.glUniform1i(recL0Loc, 2)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G1"))
-        GLES20.glUniform1i(recG1Loc, 3)
-        GLES20.glUniform1f(recGainLoc, 0.26f)
-        GLES20.glUniform1f(recSigmaLoc, 0.12f)
-        GLES20.glUniform1f(recSaoLamLoc, 0.0f)
-        GLES20.glUniform1f(recSaoTauLoc, 0.035f)
-        GLES20.glUniform1f(recNoiseLoc, 0.008f)
-        GLES20.glUniform1f(recClipLoc, 0.055f)
-        GLES30.glUniform1i(recLevelLoc, 2)
-        drawQuad(recPosLoc, recTexLoc)
-
-        pool.beginWrite("R1")
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R2"))
-        GLES20.glUniform1f(recGainLoc, 0.06f)
-        GLES20.glUniform1f(recSigmaLoc, 0.08f)
-        GLES20.glUniform1f(recSaoLamLoc, 0.024f)
-        GLES20.glUniform1f(recClipLoc, 0.055f)
-        GLES30.glUniform1i(recLevelLoc, 1)
-        drawQuad(recPosLoc, recTexLoc)
-
-        pool.beginWrite("work")
-        GLES20.glUseProgram(clarityGradeProgram)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L0"))
-        GLES20.glUniform1i(cgL0Loc, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R1"))
-        GLES20.glUniform1i(cgR1Loc, 1)
-        GLES20.glUniform1f(cgGain0Loc, 0.09f)
-        GLES20.glUniform1f(cgSigma0Loc, 0.14f)
-        GLES20.glUniform1f(cgNoiseLoc, 0.008f)
-        GLES20.glUniform1f(cgMicroLoc, 0.48f)
-        GLES20.glUniform1f(cgVibLoc, 0.62f)
-        GLES20.glUniform1f(cgShadowLoc, 0.18f)
-        drawQuad(cgPosLoc, cgTexLoc)
-
-        pool.beginWrite(currPingName)
-        GLES20.glUseProgram(temporalSsimProgram)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("work"))
-        GLES20.glUniform1i(tsCurrLoc, 0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(prevPingName))
-        GLES20.glUniform1i(tsHistLoc, 1)
-        GLES20.glUniform1f(tsMinAlphaLoc, 0.14f)
-        GLES20.glUniform1f(tsGammaLoc, 1.20f)
-        GLES20.glUniform1f(tsValidLoc, if (hasPrevFrame) 1f else 0f)
-        drawQuad(tsPosLoc, tsTexLoc)
-
-        for (u in 3 downTo 0) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + u)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        }
-
-        GLES20.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES20.glViewport(0, 0, outWidth, outHeight)
-        GLES20.glUseProgram(blitProgram)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(currPingName))
-        GLES20.glUniform1i(bTexLoc, 0)
-        drawQuad(bPositionLoc, bTexCoordLoc)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-
-        pingIdx = 1 - pingIdx
-        hasPrevFrame = true
+        runAdaptiveStage(pool, newStats, "G0", oldHistory, oldStats, 4, hasPrevFrame)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, pool.texOf("G0"))
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        runAdaptiveStage(pool, "PA", "G0", oldHistory, newStats, 0, hasPrevFrame)
+        runAdaptiveStage(pool, "PB", "PA", oldHistory, newStats, 1, hasPrevFrame)
+        runAdaptiveStage(pool, "PC", "PB", oldHistory, newStats, 2, hasPrevFrame)
+        runAdaptiveStage(pool, "PD", "PC", oldHistory, newStats, 3, hasPrevFrame)
+        runAdaptiveStage(pool, newHistory, "PB", oldHistory, newStats, 5, hasPrevFrame)
+        GLES20.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0); GLES20.glViewport(0, 0, outWidth, outHeight)
+        GLES20.glUseProgram(blitProgram); GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("PD")); GLES20.glUniform1i(bTexLoc, 0)
+        drawQuad(bPositionLoc, bTexCoordLoc); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        pingIdx = 1 - pingIdx; hasPrevFrame = true
     }
 
     private fun buildCleanDecoderFormat(src: MediaFormat): MediaFormat {
@@ -3222,6 +3186,7 @@ private class TranscodeSession(
                         awaitFrame()
                         val st = surfaceTexture!!
                         st.updateTexImage()
+                        updateSurfaceFrameDelta(st.timestamp)
                         st.getTransformMatrix(texMatrix)
                         updateUvBounds()
                         val textureNs = st.timestamp
@@ -3269,10 +3234,18 @@ private class TranscodeSession(
         if (emittedFrames == 0L) throw IllegalStateException("The decoder produced no frames")
     }
 
+    private fun updateSurfaceFrameDelta(timestampNs: Long) {
+        currentFrameDt = if (timestampNs > lastSurfaceTimestampNs && lastSurfaceTimestampNs > 0L) {
+            ((timestampNs - lastSurfaceTimestampNs).toDouble() / NS_PER_SECOND.toDouble()).toFloat().coerceIn(1f / 120f, 1f / 15f)
+        } else (1f / outFps.coerceAtLeast(1)).coerceIn(1f / 120f, 1f / 15f)
+        if (timestampNs > 0L) lastSurfaceTimestampNs = timestampNs
+    }
+
     private fun handleGridDecodedFrame(decoderPtsUs: Long, gridNs: Long) {
         awaitFrame()
         val st = surfaceTexture!!
         st.updateTexImage()
+        updateSurfaceFrameDelta(st.timestamp)
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
 
@@ -3295,6 +3268,7 @@ private class TranscodeSession(
         awaitFrame()
         val st = surfaceTexture!!
         st.updateTexImage()
+        updateSurfaceFrameDelta(st.timestamp)
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
 
@@ -3351,7 +3325,7 @@ private class TranscodeSession(
         try {
             val progs = intArrayOf(
                 probeProgram, preSdrProgram, wienerProgram, pyrReduceProgram, pyrLapProgram,
-                pyrReconProgram, clarityGradeProgram, temporalSsimProgram, blitProgram
+                pyrReconProgram, clarityGradeProgram, temporalSsimProgram, adaptiveProgram, blitProgram
             )
             for (p in progs) if (p != 0) GLES20.glDeleteProgram(p)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
@@ -3362,7 +3336,7 @@ private class TranscodeSession(
         fboPool = null
         probeProgram = 0; preSdrProgram = 0; wienerProgram = 0; pyrReduceProgram = 0
         pyrLapProgram = 0; pyrReconProgram = 0; clarityGradeProgram = 0
-        temporalSsimProgram = 0; blitProgram = 0
+        temporalSsimProgram = 0; adaptiveProgram = 0; blitProgram = 0
         oesTextureId = 0; probeFbo = 0; probeTex = 0
 
         try {
