@@ -75,6 +75,8 @@ internal object PhotoHdrMath {
         return GainMapParams(inv, lo, hi, es, eh, w.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f)
     }
 
+    fun shouldUseGainMap(hasGainMap: Boolean, sdkInt: Int): Boolean = hasGainMap && sdkInt >= 34
+
     data class DetailParams(val uAF: Float, val uAC: Float, val uToeA: Float, val uSigma0: Float)
 
     fun detailParams(iso: Int, pixelCount: Long): DetailParams = DetailParams(
