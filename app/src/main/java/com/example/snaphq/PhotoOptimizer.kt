@@ -594,7 +594,7 @@ private class PhotoGlSession(
 
             val toOkLab = if (preset == ColorPreset.SNAPHD_VIVID) 1 else 0
             runColorConvertPass(colorInputTex, workBase.fbo, dstW, dstH,
-                isP3 = if (isP3) 1 else 0, toOkLab = toOkLab, gainTex = gainTex, gain = gainMap)
+                isP3 = if (isP3) 1 else 0, toOkLab = 0, gainTex = gainTex, gain = gainMap)
             if (gainTex != null) GLES30.glDeleteTextures(1, intArrayOf(gainTex), 0)
             if (sameSize) GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0) else deleteFboSlot(1)
             onProgress(65)
@@ -611,7 +611,8 @@ private class PhotoGlSession(
             runRestrainedDetailPass(workBase.tex, detailOut.fbo, dstW, dstH,
                 detailParams.uAF, if (clarityAllowed) detailParams.uAC else 0f,
                 detailParams.uToeA, detailParams.uSigma0,
-                if (clarityAllowed) (kotlin.math.ln(maxOf(dstW, dstH).toFloat() / 500f) / kotlin.math.ln(2f)).coerceIn(2f,4f) else 0f)
+                if (clarityAllowed) (kotlin.math.ln(maxOf(dstW, dstH).toFloat() / 500f) / kotlin.math.ln(2f)).coerceIn(2f,4f) else 0f,
+                toOkLab = toOkLab)
             val outTarget = allocFbo(3, dstW, dstH, halfFloat = false)
 
             if (preset == ColorPreset.NATURAL) {
@@ -877,7 +878,7 @@ private class PhotoGlSession(
     }
 
     private fun runRestrainedDetailPass(srcTex: Int, dstFbo: Int, w: Int, h: Int,
-        uAF: Float, uAC: Float, uToeA: Float, uSigma0: Float, clarityLod: Float) {
+        uAF: Float, uAC: Float, uToeA: Float, uSigma0: Float, clarityLod: Float, toOkLab: Int) {
         validateGlDimensions(w, h, "restrained detail target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
         GLES30.glViewport(0, 0, w, h)
@@ -891,6 +892,7 @@ private class PhotoGlSession(
         setUniform1f(detailProg, "uToeA", uToeA)
         setUniform1f(detailProg, "uSigma0", uSigma0)
         setUniform1f(detailProg, "uClarityLod", clarityLod.coerceIn(0f, 4f))
+        setUniform1i(detailProg, "uToOkLab", toOkLab)
         checkGlError("restrained detail uniforms")
         drawQuad(detailProg)
     }
@@ -1196,7 +1198,8 @@ private class PhotoGlSession(
         validateUniformTypes(detailProg, mapOf(
             "uSrc" to GLES20.GL_SAMPLER_2D, "uTexel" to GLES20.GL_FLOAT_VEC2,
             "uAF" to GLES20.GL_FLOAT, "uAC" to GLES20.GL_FLOAT, "uToeA" to GLES20.GL_FLOAT,
-            "uSigma0" to GLES20.GL_FLOAT, "uClarityLod" to GLES20.GL_FLOAT
+            "uSigma0" to GLES20.GL_FLOAT, "uClarityLod" to GLES20.GL_FLOAT,
+            "uToOkLab" to GLES20.GL_INT
         ))
         validateUniformTypes(wienerProg, mapOf(
             "uSrc" to GLES20.GL_SAMPLER_2D, "uSigmaL" to GLES20.GL_FLOAT,
@@ -1395,7 +1398,9 @@ float guidedGain(vec2 uv,float Ys){
   float spatial=(i==0?1.0-f.x:f.x)*(j==0?1.0-f.y:f.y);
   float w=guide*spatial; sum+=texelFetch(uGain,q,0).r*w; ws+=w;
  }
- return sum/max(ws,1e-6);
+ float filtered=sum/max(ws,1e-6);
+ float smoothGain=textureLod(uGain,uv,uGuideLod).r;
+ return mix(filtered,smoothGain,clamp(uGainMono,0.0,1.0));
 }
 vec3 shoulder(vec3 c){
  float y=max(dot(c,LW),0.0); float yo=y<=uKnee?y:uKnee+(y-uKnee)/(1.0+1.5*(y-uKnee));
@@ -1405,7 +1410,7 @@ vec3 compressHighlights(vec3 c){
  float Y=max(dot(c,LW),0.0);
  float Hin=clamp(exp(uW*dot(uLogMax,LW)),1.05,3.0);
  if(Hin<1.02||Y<=uKnee)return c;
- float k=(Hin-1.0)/max((1.0-uKnee)*(Hin-uKnee),1e-5);
+ float k=uK>0.0?uK:(Hin-1.0)/max((1.0-uKnee)*(Hin-uKnee),1e-5);
  float Yo=uKnee+(Y-uKnee)/(1.0+k*(Y-uKnee));
  c*=Yo/max(Y,1e-5); float m=max3(c);
  if(m>1.0)c=vec3(Yo)+(c-vec3(Yo))*((1.0-Yo)/max(m-Yo,1e-5));
@@ -1423,10 +1428,12 @@ vec3 toLab(vec3 c){
 void main(){
  ivec2 p=ivec2(gl_FragCoord.xy), sz=textureSize(uSrc,0);
  vec2 uv=(vec2(p)+0.5)/vec2(sz); vec3 enc=texelFetch(uSrc,clamp(p,ivec2(0),sz-1),0).rgb;
- vec3 lin=uBaseToLinearSRGB*eotf(enc);
+ vec3 lin=eotf(enc);
+ if(uIsP3==1) lin=uBaseToLinearSRGB*lin;
  if(uHasGain==1){
   float G=guidedGain(uv,gy(enc));
   vec3 lb=mix(uLogMin,uLogMax,pow(max(vec3(G),vec3(0.0)),uInvGamma));
+  lb=mix(lb,vec3(dot(lb,LW)),clamp(uGainMono,0.0,1.0));
   float lbY=max(dot(lb,LW),-0.105);
   float wm=smoothstep(0.18,0.50,dot(lin,LW));
   float B=exp(lbY*uW*wm);
@@ -1441,11 +1448,21 @@ private val RESTRAINED_DETAIL_SHADER = """
 precision highp float;
 uniform sampler2D uSrc; uniform vec2 uTexel;
 uniform float uAF,uAC,uToeA,uSigma0,uClarityLod;
+uniform int uToOkLab;
 out vec4 fragColor;
 const vec3 LW=vec3(0.2126,0.7152,0.0722);
 float Y(vec3 c){return dot(c,LW);}
 float gy(vec3 c){vec3 g=mix(c*12.92,1.055*pow(max(c,vec3(0.0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));return Y(g);}
 float M(vec3 c){return max(c.r,max(c.g,c.b));}
+float cb(float x){return sign(x)*pow(abs(x),1.0/3.0);}
+vec3 toLab(vec3 c){
+ float l=cb(dot(c,vec3(.4122214708,.5363325363,.0514459929)));
+ float m=cb(dot(c,vec3(.2119034982,.6806995451,.1073969566)));
+ float s=cb(dot(c,vec3(.0883024619,.2817188376,.6299787005)));
+ return vec3(.2104542553*l+.7936177850*m-.0040720468*s,
+ 1.9779984951*l-2.4285922050*m+.4505937099*s,
+ .0259040371*l+.7827717662*m-.8086757660*s);
+}
 void main(){
  vec2 uv=gl_FragCoord.xy*uTexel; vec3 c0=texture(uSrc,uv).rgb; float y0=Y(c0);
  float b1=0.25*(Y(texture(uSrc,uv+uTexel*vec2(-.5,-.5)).rgb)+Y(texture(uSrc,uv+uTexel*vec2(.5,-.5)).rgb)+Y(texture(uSrc,uv+uTexel*vec2(-.5,.5)).rgb)+Y(texture(uSrc,uv+uTexel*vec2(.5,.5)).rgb));
@@ -1474,7 +1491,7 @@ void main(){
  vec3 rgb=c0*clamp(yt/max(y0,1e-3),.8,1.25);
  float toe=clamp(1.0-4.0*M(rgb),0.0,1.0);
  rgb*=1.0+uToeA*27.0*toe*toe; rgb/=max(1.0,M(rgb));
- fragColor=vec4(max(rgb,vec3(0.0)),1.0);
+ fragColor=vec4(uToOkLab==1?toLab(max(rgb,vec3(0.0))):max(rgb,vec3(0.0)),1.0);
 }
 """.trimIndent()
 
