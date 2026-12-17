@@ -137,7 +137,8 @@ object PhotoOptimizer {
                     iso = iso,
                     scene = scene,
                     preset = preset,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    gainMap = decoded.gainMap
                 ).execute()
             } finally {
                 if (!decoded.bitmap.isRecycled) decoded.bitmap.recycle()
@@ -280,7 +281,8 @@ object PhotoOptimizer {
                         iso = iso,
                         scene = scene,
                         preset = preset,
-                        onProgress = { onProgress(18 + index * 17 + it.coerceIn(0, 10)) }
+                        onProgress = { onProgress(18 + index * 17 + it.coerceIn(0, 10)) },
+                        forceNoClarity = true
                     ).execute()
                     val save = canvas.save()
                     canvas.clipRect(core)
@@ -318,9 +320,39 @@ object PhotoOptimizer {
         }
     }
 
+    internal data class GainMapInput(
+        val contents: Bitmap,
+        val inverseGamma: FloatArray,
+        val logRatioMin: FloatArray,
+        val logRatioMax: FloatArray,
+        val epsilonSdr: FloatArray,
+        val epsilonHdr: FloatArray,
+        val virtualSdrHeadroom: Float
+    )
+
+    private fun extractGainMap(bitmap: Bitmap): GainMapInput? {
+        if (Build.VERSION.SDK_INT < 34) return null
+        return try {
+            val gainmap = bitmap.gainmap ?: return null
+            val contents = gainmap.gainmapContents ?: return null
+            val params = PhotoHdrMath.sanitizeGainMap(
+                gamma = gainmap.gamma, ratioMin = gainmap.ratioMin, ratioMax = gainmap.ratioMax,
+                epsilonSdr = gainmap.epsilonSdr, epsilonHdr = gainmap.epsilonHdr,
+                hdrHeadroom = gainmap.displayRatioForFullHdr,
+                sdrHeadroom = gainmap.displayRatioForHdrTransition
+            )
+            GainMapInput(contents, params.inverseGamma, params.logRatioMin, params.logRatioMax,
+                params.epsilonSdr, params.epsilonHdr, params.virtualSdrHeadroom)
+        } catch (t: Throwable) {
+            android.util.Log.w("SnapHD", "GainMap unavailable; using SDR soft shoulder", t)
+            null
+        }
+    }
+
     private data class DecodedPhoto(
         val bitmap: Bitmap,
-        val isP3: Boolean
+        val isP3: Boolean,
+        val gainMap: GainMapInput? = null
     )
 
     private fun readIso(context: Context, uri: Uri): Int {
@@ -355,10 +387,9 @@ object PhotoOptimizer {
                     isP3 = false
                 }
             }
-            val hasGainMap = safelyHasGainMap(bmp)
-            if (hasGainMap) android.util.Log.d("SnapHD", "GainMap present; retaining safe SDR highlight shoulder for JPEG export")
+            val gainMap = extractGainMap(bmp)
             val finalBmp = ensureArgb8888(bmp)
-            return DecodedPhoto(finalBmp, isP3)
+            return DecodedPhoto(finalBmp, isP3, gainMap)
         } else {
             val orientation = try {
                 context.contentResolver.openInputStream(uri)?.use { s ->
@@ -496,7 +527,9 @@ private class PhotoGlSession(
     private val iso: Int,
     private val scene: PhotoOptimizer.SceneStats,
     private val preset: ColorPreset,
-    private val onProgress: (Int) -> Unit
+    private val onProgress: (Int) -> Unit,
+    private val gainMap: PhotoOptimizer.GainMapInput? = null,
+    private val forceNoClarity: Boolean = false
 ) {
 
     private companion object {
@@ -512,9 +545,10 @@ private class PhotoGlSession(
     private var wienerProg = 0
     private var gaussProg = 0
     private var finalGradeProg = 0
+    private var detailProg = 0
 
-    private val textures = IntArray(8)
-    private val fbos = IntArray(8)
+    private val textures = IntArray(9)
+    private val fbos = IntArray(9)
     private var allocatedCount = 0
     private var maxTextureSize = 0
     private var maxViewportWidth = 0
@@ -540,6 +574,7 @@ private class PhotoGlSession(
             val srcH = srcBitmap.height
 
             val srcTex = uploadSourceSrgb(srcBitmap)
+            val gainTex = gainMap?.let { uploadGainMapTexture(it.contents) }
             if (!srcBitmap.isRecycled) srcBitmap.recycle()
             val workBase = allocFbo(2, dstW, dstH, halfFloat = true)
             val sameSize = srcW == dstW && srcH == dstH
@@ -558,24 +593,39 @@ private class PhotoGlSession(
             onProgress(55)
 
             val toOkLab = if (preset == ColorPreset.SNAPHD_VIVID) 1 else 0
-            runColorConvertPass(colorInputTex, workBase.fbo, dstW, dstH, isP3 = if (isP3) 1 else 0, toOkLab = toOkLab)
+            runColorConvertPass(colorInputTex, workBase.fbo, dstW, dstH,
+                isP3 = if (isP3) 1 else 0, toOkLab = toOkLab, gainTex = gainTex, gain = gainMap)
+            if (gainTex != null) GLES30.glDeleteTextures(1, intArrayOf(gainTex), 0)
             if (sameSize) GLES30.glDeleteTextures(1, intArrayOf(srcTex), 0) else deleteFboSlot(1)
             onProgress(65)
 
+            val detailOut = allocFbo(8, dstW, dstH, halfFloat = true)
+            val detailParams = PhotoHdrMath.detailParams(iso, dstW.toLong() * dstH.toLong())
+            val clarityAllowed = !forceNoClarity && dstW.toLong() * dstH.toLong() <= 26_000_000L
+            if (clarityAllowed) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, workBase.tex)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+                checkGlError("generate fused-image clarity mipmaps")
+            }
+            runRestrainedDetailPass(workBase.tex, detailOut.fbo, dstW, dstH,
+                detailParams.uAF, if (clarityAllowed) detailParams.uAC else 0f,
+                detailParams.uToeA, detailParams.uSigma0,
+                if (clarityAllowed) (kotlin.math.ln(maxOf(dstW, dstH).toFloat() / 500f) / kotlin.math.ln(2f)).coerceIn(2f,4f) else 0f)
             val outTarget = allocFbo(3, dstW, dstH, halfFloat = false)
 
             if (preset == ColorPreset.NATURAL) {
                 runFinalOutputPass(
-                    g0Tex = workBase.tex,
-                    g1Tex = workBase.tex,
-                    g2Tex = workBase.tex,
-                    g3Tex = workBase.tex,
+                    g0Tex = detailOut.tex,
+                    g1Tex = detailOut.tex,
+                    g2Tex = detailOut.tex,
+                    g3Tex = detailOut.tex,
                     dstFbo = outTarget.fbo,
                     vivid = false
                 )
             } else {
                 val wienerOut = allocFbo(4, dstW, dstH, halfFloat = true)
-                runWienerPass(workBase.tex, wienerOut.fbo, dstW, dstH, iso)
+                runWienerPass(detailOut.tex, wienerOut.fbo, dstW, dstH, iso)
                 onProgress(72)
 
                 val w1 = ((dstW + 1) / 2).coerceAtLeast(1)
@@ -605,6 +655,7 @@ private class PhotoGlSession(
             }
 
             deleteFboSlot(2)
+            deleteFboSlot(8)
             if (preset != ColorPreset.NATURAL) {
                 deleteFboSlot(4)
                 deleteFboSlot(5)
@@ -730,6 +781,22 @@ private class PhotoGlSession(
         }
     }
 
+    private fun uploadGainMapTexture(bitmap: Bitmap): Int {
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        val texture = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        validateGlDimensions(bitmap.width, bitmap.height, "GainMap texture")
+        uploadBitmapToRgba8Texture(texture, bitmap)
+        checkGlError("GainMap raw UNORM upload")
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        return texture
+    }
+
     private fun uploadSourceSrgb(bitmap: Bitmap): Int {
         val texArr = IntArray(1)
         GLES30.glGenTextures(1, texArr, 0)
@@ -772,12 +839,8 @@ private class PhotoGlSession(
     }
 
     private fun runColorConvertPass(
-        srcTex: Int,
-        dstFbo: Int,
-        w: Int,
-        h: Int,
-        isP3: Int,
-        toOkLab: Int
+        srcTex: Int, dstFbo: Int, w: Int, h: Int, isP3: Int, toOkLab: Int,
+        gainTex: Int?, gain: PhotoOptimizer.GainMapInput?
     ) {
         validateGlDimensions(w, h, "render target")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
@@ -790,8 +853,46 @@ private class PhotoGlSession(
         setUniform1i(colorConvProg, "uSrc", 0)
         setUniform1i(colorConvProg, "uIsP3", isP3)
         setUniform1i(colorConvProg, "uToOkLab", toOkLab)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, gainTex ?: srcTex)
+        setUniform1i(colorConvProg, "uGain", 1)
+        setUniform1i(colorConvProg, "uHasGain", if (gain != null && gainTex != null) 1 else 0)
+        setUniform3fv(colorConvProg, "uInvGamma", gain?.inverseGamma ?: floatArrayOf(1f,1f,1f))
+        setUniform3fv(colorConvProg, "uLogMin", gain?.logRatioMin ?: floatArrayOf(0f,0f,0f))
+        setUniform3fv(colorConvProg, "uLogMax", gain?.logRatioMax ?: floatArrayOf(0f,0f,0f))
+        setUniform3fv(colorConvProg, "uEpsSdr", gain?.epsilonSdr ?: floatArrayOf(0f,0f,0f))
+        setUniform3fv(colorConvProg, "uEpsHdr", gain?.epsilonHdr ?: floatArrayOf(0f,0f,0f))
+        setUniform1f(colorConvProg, "uW", gain?.virtualSdrHeadroom ?: 0f)
+        setUniform1f(colorConvProg, "uKnee", 0.72f)
+        setUniform1f(colorConvProg, "uK", 0f)
+        setUniform1f(colorConvProg, "uGainMono", 0f)
+        setUniform1f(colorConvProg, "uGuideLod", 0f)
+        setUniformMatrix3(colorConvProg, "uBaseToLinearSRGB", if (isP3 == 1) floatArrayOf(
+            1.2249401f,-0.2249404f,0f, -0.0420569f,1.0420571f,0f, -0.0196376f,-0.0786361f,1.0982735f
+        ) else floatArrayOf(1f,0f,0f, 0f,1f,0f, 0f,0f,1f))
         checkGlError("color conversion uniform binding")
         drawQuad(colorConvProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    private fun runRestrainedDetailPass(srcTex: Int, dstFbo: Int, w: Int, h: Int,
+        uAF: Float, uAC: Float, uToeA: Float, uSigma0: Float, clarityLod: Float) {
+        validateGlDimensions(w, h, "restrained detail target")
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(detailProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
+        setUniform1i(detailProg, "uSrc", 0)
+        setUniform2f(detailProg, "uTexel", 1f / w, 1f / h)
+        setUniform1f(detailProg, "uAF", uAF)
+        setUniform1f(detailProg, "uAC", uAC)
+        setUniform1f(detailProg, "uToeA", uToeA)
+        setUniform1f(detailProg, "uSigma0", uSigma0)
+        setUniform1f(detailProg, "uClarityLod", clarityLod.coerceIn(0f, 4f))
+        checkGlError("restrained detail uniforms")
+        drawQuad(detailProg)
     }
 
     private fun runWienerPass(srcTex: Int, dstFbo: Int, w: Int, h: Int, iso: Int) {
@@ -988,6 +1089,24 @@ private class PhotoGlSession(
         }
     }
 
+    private fun setUniform2f(program: Int, name: String, x: Float, y: Float) {
+        val location = GLES20.glGetUniformLocation(program, name)
+        check(location >= 0) { "Uniform '$name' is unavailable in program $program" }
+        GLES20.glUniform2f(location, x, y)
+    }
+
+    private fun setUniform3fv(program: Int, name: String, values: FloatArray) {
+        val location = GLES20.glGetUniformLocation(program, name)
+        check(location >= 0 && values.size == 3) { "Invalid vec3 uniform '$name'" }
+        GLES20.glUniform3fv(location, 1, values, 0)
+    }
+
+    private fun setUniformMatrix3(program: Int, name: String, values: FloatArray) {
+        val location = GLES20.glGetUniformLocation(program, name)
+        check(location >= 0 && values.size == 9) { "Invalid mat3 uniform '$name'" }
+        GLES20.glUniformMatrix3fv(location, 1, false, values, 0)
+    }
+
     private fun setUniform1i(program: Int, name: String, value: Int) {
         val location = GLES20.glGetUniformLocation(program, name)
         check(location >= 0) { "Uniform '$name' is unavailable in program $program" }
@@ -1059,13 +1178,25 @@ private class PhotoGlSession(
         wienerProg = createProgram(VERTEX_SHADER, OKLAB_WIENER_SHADER)
         gaussProg = createProgram(VERTEX_SHADER, GAUSS_REDUCE_2D_SHADER)
         finalGradeProg = createProgram(VERTEX_SHADER, FINAL_GRADE_SHADER)
+        detailProg = createProgram(VERTEX_SHADER, RESTRAINED_DETAIL_SHADER)
         validateUniformTypes(lanczosProg, mapOf(
             "uSrc" to GLES20.GL_SAMPLER_2D, "uAxis" to GLES20.GL_INT,
             "uSrcLen" to GLES20.GL_INT, "uRatio" to GLES20.GL_FLOAT
         ))
         validateUniformTypes(colorConvProg, mapOf(
-            "uSrc" to GLES20.GL_SAMPLER_2D, "uIsP3" to GLES20.GL_INT,
-            "uToOkLab" to GLES20.GL_INT
+            "uSrc" to GLES20.GL_SAMPLER_2D, "uGain" to GLES20.GL_SAMPLER_2D,
+            "uIsP3" to GLES20.GL_INT, "uToOkLab" to GLES20.GL_INT, "uHasGain" to GLES20.GL_INT,
+            "uInvGamma" to GLES20.GL_FLOAT_VEC3, "uLogMin" to GLES20.GL_FLOAT_VEC3,
+            "uLogMax" to GLES20.GL_FLOAT_VEC3, "uEpsSdr" to GLES20.GL_FLOAT_VEC3,
+            "uEpsHdr" to GLES20.GL_FLOAT_VEC3, "uW" to GLES20.GL_FLOAT,
+            "uKnee" to GLES20.GL_FLOAT, "uK" to GLES20.GL_FLOAT,
+            "uGainMono" to GLES20.GL_FLOAT, "uGuideLod" to GLES20.GL_FLOAT,
+            "uBaseToLinearSRGB" to GLES20.GL_FLOAT_MAT3
+        ))
+        validateUniformTypes(detailProg, mapOf(
+            "uSrc" to GLES20.GL_SAMPLER_2D, "uTexel" to GLES20.GL_FLOAT_VEC2,
+            "uAF" to GLES20.GL_FLOAT, "uAC" to GLES20.GL_FLOAT, "uToeA" to GLES20.GL_FLOAT,
+            "uSigma0" to GLES20.GL_FLOAT, "uClarityLod" to GLES20.GL_FLOAT
         ))
         validateUniformTypes(wienerProg, mapOf(
             "uSrc" to GLES20.GL_SAMPLER_2D, "uSigmaL" to GLES20.GL_FLOAT,
@@ -1147,7 +1278,7 @@ private class PhotoGlSession(
 
     private fun release() {
         try {
-            val progs = intArrayOf(lanczosProg, colorConvProg, wienerProg, gaussProg, finalGradeProg)
+            val progs = intArrayOf(lanczosProg, colorConvProg, wienerProg, gaussProg, finalGradeProg, detailProg)
             for (p in progs) if (p != 0) GLES20.glDeleteProgram(p)
             if (allocatedCount > 0) {
                 GLES30.glDeleteFramebuffers(allocatedCount, fbos, 0)
@@ -1241,61 +1372,109 @@ private val COLOR_CONVERT_SHADER = """
 #version 300 es
 precision highp float;
 precision highp int;
-
-uniform sampler2D uSrc;
-uniform int uIsP3;
-uniform int uToOkLab;
+uniform sampler2D uSrc; uniform sampler2D uGain;
+uniform int uIsP3; uniform int uToOkLab; uniform int uHasGain;
+uniform vec3 uInvGamma; uniform vec3 uLogMin; uniform vec3 uLogMax;
+uniform vec3 uEpsSdr; uniform vec3 uEpsHdr; uniform float uW;
+uniform float uKnee; uniform float uK; uniform float uGainMono; uniform float uGuideLod;
+uniform mat3 uBaseToLinearSRGB;
 out vec4 fragColor;
-
-const mat3 P3_TO_SRGB = mat3(
-   1.2249401, -0.0420569, -0.0196376,
-  -0.2249404,  1.0420571, -0.0786361,
-   0.0,        0.0,        1.0982735
-);
-
-vec3 gamutCompress(vec3 c) {
-    float Y  = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    float mn = min(c.r, min(c.g, c.b));
-    float mx = max(c.r, max(c.g, c.b));
-    float t = 1.0;
-    if (mn < 0.0) t = min(t, Y / max(Y - mn, 1e-6));
-    if (mx > 1.0) t = min(t, (1.0 - Y) / max(mx - Y, 1e-6));
-    return clamp(vec3(Y) + (c - vec3(Y)) * t, 0.0, 1.0);
+const vec3 LW=vec3(0.2126,0.7152,0.0722);
+vec3 eotf(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),c));}
+float gy(vec3 c){return dot(c,LW);}
+float max3(vec3 c){return max(c.r,max(c.g,c.b));}
+float guidedGain(vec2 uv,float Ys){
+ ivec2 gs=textureSize(uGain,0), bs=textureSize(uSrc,0);
+ vec2 gp=uv*vec2(gs)-0.5; ivec2 p=ivec2(floor(gp)); vec2 f=fract(gp);
+ float sum=0.0,ws=0.0;
+ for(int j=0;j<2;j++)for(int i=0;i<2;i++){
+  ivec2 q=clamp(p+ivec2(i,j),ivec2(0),gs-1);
+  vec2 guv=(vec2(q)+0.5)/vec2(gs);
+  ivec2 bp=clamp(ivec2(guv*vec2(bs)),ivec2(0),bs-1);
+  float guide=exp(-24.0*abs(gy(texelFetch(uSrc,bp,0).rgb)-Ys));
+  float spatial=(i==0?1.0-f.x:f.x)*(j==0?1.0-f.y:f.y);
+  float w=guide*spatial; sum+=texelFetch(uGain,q,0).r*w; ws+=w;
+ }
+ return sum/max(ws,1e-6);
 }
-
-float cbrt1(float x) {
-    return sign(x) * pow(abs(x), 1.0 / 3.0);
+vec3 shoulder(vec3 c){
+ float y=max(dot(c,LW),0.0); float yo=y<=uKnee?y:uKnee+(y-uKnee)/(1.0+1.5*(y-uKnee));
+ return c*(yo/max(y,1e-5));
 }
-
-vec3 linearToOKLab(vec3 c) {
-    float l = dot(c, vec3(0.4122214708, 0.5363325363, 0.0514459929));
-    float m = dot(c, vec3(0.2119034982, 0.6806995451, 0.1073969566));
-    float s = dot(c, vec3(0.0883024619, 0.2817188376, 0.6299787005));
-    l = cbrt1(l); m = cbrt1(m); s = cbrt1(s);
-    return vec3(
-        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
-    );
+vec3 compressHighlights(vec3 c){
+ float Y=max(dot(c,LW),0.0);
+ float Hin=clamp(exp(uW*dot(uLogMax,LW)),1.05,3.0);
+ if(Hin<1.02||Y<=uKnee)return c;
+ float k=(Hin-1.0)/max((1.0-uKnee)*(Hin-uKnee),1e-5);
+ float Yo=uKnee+(Y-uKnee)/(1.0+k*(Y-uKnee));
+ c*=Yo/max(Y,1e-5); float m=max3(c);
+ if(m>1.0)c=vec3(Yo)+(c-vec3(Yo))*((1.0-Yo)/max(m-Yo,1e-5));
+ return max(c,vec3(0.0));
 }
+float cb(float x){return sign(x)*pow(abs(x),1.0/3.0);}
+vec3 toLab(vec3 c){
+ float l=cb(dot(c,vec3(0.4122214708,0.5363325363,0.0514459929)));
+ float m=cb(dot(c,vec3(0.2119034982,0.6806995451,0.1073969566)));
+ float s=cb(dot(c,vec3(0.0883024619,0.2817188376,0.6299787005)));
+ return vec3(0.2104542553*l+0.7936177850*m-0.0040720468*s,
+ 1.9779984951*l-2.4285922050*m+0.4505937099*s,
+ 0.0259040371*l+0.7827717662*m-0.8086757660*s);
+}
+void main(){
+ ivec2 p=ivec2(gl_FragCoord.xy), sz=textureSize(uSrc,0);
+ vec2 uv=(vec2(p)+0.5)/vec2(sz); vec3 enc=texelFetch(uSrc,clamp(p,ivec2(0),sz-1),0).rgb;
+ vec3 lin=uBaseToLinearSRGB*eotf(enc);
+ if(uHasGain==1){
+  float G=guidedGain(uv,gy(enc));
+  vec3 lb=mix(uLogMin,uLogMax,pow(max(vec3(G),vec3(0.0)),uInvGamma));
+  float lbY=max(dot(lb,LW),-0.105);
+  float wm=smoothstep(0.18,0.50,dot(lin,LW));
+  float B=exp(lbY*uW*wm);
+  lin=compressHighlights(max((lin+uEpsSdr)*B-uEpsHdr,vec3(0.0)));
+ }else lin=shoulder(lin);
+ fragColor=vec4(uToOkLab==1?toLab(lin):lin,1.0);
+}
+""".trimIndent()
 
-float srgbEotf1(float c) { return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
-vec3 srgbEotf(vec3 c) { return vec3(srgbEotf1(c.r), srgbEotf1(c.g), srgbEotf1(c.b)); }
-
-void main() {
-    ivec2 coord = ivec2(gl_FragCoord.xy);
-    ivec2 maxC = textureSize(uSrc, 0) - 1;
-    vec3 rgb = srgbEotf(texelFetch(uSrc, clamp(coord, ivec2(0), maxC), 0).rgb);
-    if (uIsP3 == 1) {
-        rgb = gamutCompress(P3_TO_SRGB * rgb);
-    } else {
-        rgb = clamp(rgb, 0.0, 1.0);
-    }
-    if (uToOkLab == 1) {
-        fragColor = vec4(linearToOKLab(rgb), 1.0);
-    } else {
-        fragColor = vec4(rgb, 1.0);
-    }
+private val RESTRAINED_DETAIL_SHADER = """
+#version 300 es
+precision highp float;
+uniform sampler2D uSrc; uniform vec2 uTexel;
+uniform float uAF,uAC,uToeA,uSigma0,uClarityLod;
+out vec4 fragColor;
+const vec3 LW=vec3(0.2126,0.7152,0.0722);
+float Y(vec3 c){return dot(c,LW);}
+float gy(vec3 c){vec3 g=mix(c*12.92,1.055*pow(max(c,vec3(0.0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));return Y(g);}
+float M(vec3 c){return max(c.r,max(c.g,c.b));}
+void main(){
+ vec2 uv=gl_FragCoord.xy*uTexel; vec3 c0=texture(uSrc,uv).rgb; float y0=Y(c0);
+ float b1=0.25*(Y(texture(uSrc,uv+uTexel*vec2(-.5,-.5)).rgb)+Y(texture(uSrc,uv+uTexel*vec2(.5,-.5)).rgb)+Y(texture(uSrc,uv+uTexel*vec2(-.5,.5)).rgb)+Y(texture(uSrc,uv+uTexel*vec2(.5,.5)).rgb));
+ float a=gy(texture(uSrc,uv+uTexel*vec2(-1,-1)).rgb), b=gy(texture(uSrc,uv+uTexel*vec2(0,-1)).rgb), c=gy(texture(uSrc,uv+uTexel*vec2(1,-1)).rgb);
+ float d=gy(texture(uSrc,uv+uTexel*vec2(-1,0)).rgb), e=gy(c0), f=gy(texture(uSrc,uv+uTexel*vec2(1,0)).rgb);
+ float g=gy(texture(uSrc,uv+uTexel*vec2(-1,1)).rgb), h=gy(texture(uSrc,uv+uTexel*vec2(0,1)).rgb), i=gy(texture(uSrc,uv+uTexel*vec2(1,1)).rgb);
+ float q0=(b-a)*(d-a),q1=(c-b)*(f-b),q2=(h-g)*(d-g),q3=(i-h)*(f-h);
+ float jxx=(b-a)*(b-a)+(c-b)*(c-b)+(h-g)*(h-g)+(i-h)*(i-h);
+ float jyy=(d-a)*(d-a)+(f-b)*(f-b)+(d-g)*(d-g)+(f-h)*(f-h);
+ float jxy=q0+q1+q2+q3,trace=jxx+jyy;
+ float disc=sqrt(max((jxx-jyy)*(jxx-jyy)+4.0*jxy*jxy,0.0));
+ float coherenceGate=smoothstep(.35,.72,disc/max(trace,1e-8));
+ float gx=(-a+c-2.0*d+2.0*f-g+i)/8.0,gyy=(-a-2.0*b-c+g+2.0*h+i)/8.0;
+ float grad=length(vec2(gx,gyy));
+ float sg=uSigma0*(1.0+1.5*(1.0-smoothstep(0.0,.3,b1)));
+ float D0=y0-b1,q=D0/(1.6*sg); D0*=q*q/(1.0+q*q);
+ float ge=smoothstep(max(2.0*sg,.010),max(6.0*sg,.040),grad);
+ float gl=smoothstep(.06,.28,b1)*(1.0-.7*smoothstep(.88,.98,b1));
+ float dF=uAF*ge*gl*coherenceGate*D0;
+ vec3 mip=textureLod(uSrc,uv,uClarityLod).rgb; float b2=Y(mip),D1=b1-b2;
+ float dC=uAC*D1*exp(-(D1*D1)/.0064)*smoothstep(.04,.25,b1);
+ float delta=clamp(dF+dC,max(-.04,-.35*y0),.05);
+ float xp=Y(texture(uSrc,uv+vec2(uTexel.x,0)).rgb),xm=Y(texture(uSrc,uv-vec2(uTexel.x,0)).rgb);
+ float yp=Y(texture(uSrc,uv+vec2(0,uTexel.y)).rgb),ym=Y(texture(uSrc,uv-vec2(0,uTexel.y)).rgb);
+ float yt=clamp(y0+delta,max(-.04,-.35*y0,min(min(xp,xm),min(yp,ym))-.012),max(y0,max(max(xp,xm),max(yp,ym))+.012));
+ vec3 rgb=c0*clamp(yt/max(y0,1e-3),.8,1.25);
+ float toe=clamp(1.0-4.0*M(rgb),0.0,1.0);
+ rgb*=1.0+uToeA*27.0*toe*toe; rgb/=max(1.0,M(rgb));
+ fragColor=vec4(max(rgb,vec3(0.0)),1.0);
 }
 """.trimIndent()
 
