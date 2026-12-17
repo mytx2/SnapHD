@@ -339,7 +339,7 @@ object PhotoOptimizer {
                 gamma = gainmap.gamma, ratioMin = gainmap.ratioMin, ratioMax = gainmap.ratioMax,
                 epsilonSdr = gainmap.epsilonSdr, epsilonHdr = gainmap.epsilonHdr,
                 hdrHeadroom = gainmap.displayRatioForFullHdr,
-                sdrHeadroom = gainmap.displayRatioForHdrTransition
+                sdrHeadroom = gainmap.minDisplayRatioForHdrTransition
             )
             GainMapInput(contents, params.inverseGamma, params.logRatioMin, params.logRatioMax,
                 params.epsilonSdr, params.epsilonHdr, params.virtualSdrHeadroom)
@@ -851,7 +851,7 @@ private class PhotoGlSession(
         GLES20.glUseProgram(colorConvProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-        setUniform1i(colorConvProg, "uSrc", 0)
+        setUniform1i(colorConvProg, "uSdr", 0)
         setUniform1i(colorConvProg, "uIsP3", isP3)
         setUniform1i(colorConvProg, "uToOkLab", toOkLab)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
@@ -1186,7 +1186,7 @@ private class PhotoGlSession(
             "uSrcLen" to GLES20.GL_INT, "uRatio" to GLES20.GL_FLOAT
         ))
         validateUniformTypes(colorConvProg, mapOf(
-            "uSrc" to GLES20.GL_SAMPLER_2D, "uGain" to GLES20.GL_SAMPLER_2D,
+            "uSdr" to GLES20.GL_SAMPLER_2D, "uGain" to GLES20.GL_SAMPLER_2D,
             "uIsP3" to GLES20.GL_INT, "uToOkLab" to GLES20.GL_INT, "uHasGain" to GLES20.GL_INT,
             "uInvGamma" to GLES20.GL_FLOAT_VEC3, "uLogMin" to GLES20.GL_FLOAT_VEC3,
             "uLogMax" to GLES20.GL_FLOAT_VEC3, "uEpsSdr" to GLES20.GL_FLOAT_VEC3,
@@ -1375,7 +1375,7 @@ private val COLOR_CONVERT_SHADER = """
 #version 300 es
 precision highp float;
 precision highp int;
-uniform sampler2D uSrc; uniform sampler2D uGain;
+uniform sampler2D uSdr; uniform sampler2D uGain;
 uniform int uIsP3; uniform int uToOkLab; uniform int uHasGain;
 uniform vec3 uInvGamma; uniform vec3 uLogMin; uniform vec3 uLogMax;
 uniform vec3 uEpsSdr; uniform vec3 uEpsHdr; uniform float uW;
@@ -1387,14 +1387,14 @@ vec3 eotf(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.
 float gy(vec3 c){return dot(c,LW);}
 float max3(vec3 c){return max(c.r,max(c.g,c.b));}
 float guidedGain(vec2 uv,float Ys){
- ivec2 gs=textureSize(uGain,0), bs=textureSize(uSrc,0);
+ ivec2 gs=textureSize(uGain,0), bs=textureSize(uSdr,0);
  vec2 gp=uv*vec2(gs)-0.5; ivec2 p=ivec2(floor(gp)); vec2 f=fract(gp);
  float sum=0.0,ws=0.0;
  for(int j=0;j<2;j++)for(int i=0;i<2;i++){
   ivec2 q=clamp(p+ivec2(i,j),ivec2(0),gs-1);
   vec2 guv=(vec2(q)+0.5)/vec2(gs);
   ivec2 bp=clamp(ivec2(guv*vec2(bs)),ivec2(0),bs-1);
-  float guide=exp(-24.0*abs(gy(texelFetch(uSrc,bp,0).rgb)-Ys));
+  float guide=exp(-24.0*abs(gy(texelFetch(uSdr,bp,0).rgb)-Ys));
   float spatial=(i==0?1.0-f.x:f.x)*(j==0?1.0-f.y:f.y);
   float w=guide*spatial; sum+=texelFetch(uGain,q,0).r*w; ws+=w;
  }
@@ -1426,8 +1426,8 @@ vec3 toLab(vec3 c){
  0.0259040371*l+0.7827717662*m-0.8086757660*s);
 }
 void main(){
- ivec2 p=ivec2(gl_FragCoord.xy), sz=textureSize(uSrc,0);
- vec2 uv=(vec2(p)+0.5)/vec2(sz); vec3 enc=texelFetch(uSrc,clamp(p,ivec2(0),sz-1),0).rgb;
+ ivec2 p=ivec2(gl_FragCoord.xy), sz=textureSize(uSdr,0);
+ vec2 uv=(vec2(p)+0.5)/vec2(sz); vec3 enc=texelFetch(uSdr,clamp(p,ivec2(0),sz-1),0).rgb;
  vec3 lin=eotf(enc);
  if(uIsP3==1) lin=uBaseToLinearSRGB*lin;
  if(uHasGain==1){
