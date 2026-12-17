@@ -1861,7 +1861,12 @@ float lum(vec3 c){return dot(max(c,vec3(0.0)),Y709);}
 float hash12(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 void main(){
  vec2 uv=clamp(vTexCoord,vec2(0.0),vec2(1.0));vec3 c=max(texture(uCurrent,uv).rgb,vec3(0.0));
- vec4 st=texelFetch(uStats,ivec2(0),0);float avgY=clamp(st.r,0.0,1.0),motion=clamp(st.g,0.0,1.0),pan=clamp(st.b,0.0,1.0);
+ vec4 st=texelFetch(uStats,ivec2(0),0);
+ // Valid stats writes carry alpha=1; invalid or uninitialized values use neutral adaptation.
+ float statsValid=step(0.5,st.a)*step(1e-4,st.r);
+ float avgY=statsValid>0.5?clamp(st.r,0.0,1.0):lum(c);
+ float motion=statsValid>0.5?clamp(st.g,0.0,1.0):0.0;
+ float pan=statsValid>0.5?clamp(st.b,0.0,1.0):0.0;
  if(uStage==4){
   vec2 q[16];q[0]=vec2(.125,.125);q[1]=vec2(.375,.125);q[2]=vec2(.625,.125);q[3]=vec2(.875,.125);
   q[4]=vec2(.125,.375);q[5]=vec2(.375,.375);q[6]=vec2(.625,.375);q[7]=vec2(.875,.375);
@@ -1871,12 +1876,16 @@ void main(){
   y/=16.0;m/=16.0;if(uHistoryValid==0){fragColor=vec4(y,0.0,0.0,1.0);return;}float a=1.0-exp(-clamp(uDt,1.0/120.0,1.0/15.0)*3.0);
   fragColor=vec4(mix(st.r,y,a),mix(st.g,clamp(m/.075,0.0,1.0),a),mix(st.b,smoothstep(.035,.095,m),a),1.0);return;
  }
- if(uStage==0){vec3 b=textureLod(uCurrent,uv,2.0).rgb;float y=lum(c),yb=lum(b);float f=(1.0-smoothstep(.012,.055,abs(y-yb)))*(1.0-smoothstep(.08,.42,y));vec3 o=mix(c,vec3(y)+(c-vec3(y))*.38,clamp(f*.62,0.0,.62));fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
- if(uStage==1){vec3 h=max(texture(uHistory,uv).rgb,vec3(0.0));float mm=clamp(abs(lum(c)-lum(h))*8.0+motion*.55,0.0,1.0);float w=(uHistoryValid==1)?(.76*(1.0-smoothstep(.08,.62,mm))*(1.0-pan)):0.0;h=clamp(h,max(c-vec3(.045),vec3(0.0)),c+vec3(.045));vec3 b=mix(c,h,w),r=c-b;fragColor=vec4(max(b+r*mix(.78,.96,smoothstep(.008,.055,length(r))),vec3(0.0)),1.0);return;}
+ if(uStage==0){vec3 b=textureLod(uCurrent,uv,2.0).rgb;float y=lum(c),yb=lum(b);float sceneDark=1.0-smoothstep(.18,.42,avgY);float f=(1.0-smoothstep(.012,.055,abs(y-yb)))*(1.0-smoothstep(.08,.42,y))*sceneDark;vec3 o=mix(c,vec3(y)+(c-vec3(y))*.38,clamp(f*.62,0.0,.62));fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
+ if(uStage==1){vec3 h=max(texture(uHistory,uv).rgb,vec3(0.0));float rgbDelta=max(max(abs(c.r-h.r),abs(c.g-h.g)),abs(c.b-h.b));float mm=clamp(max(abs(lum(c)-lum(h)),rgbDelta)*8.0+motion*.70,0.0,1.0);float w=(uHistoryValid==1)?(.76*(1.0-smoothstep(.045,.24,mm))*(1.0-pan)):0.0;h=clamp(h,max(c-vec3(.045),vec3(0.0)),c+vec3(.045));vec3 b=mix(c,h,w),r=c-b;fragColor=vec4(max(b+r*mix(.78,.96,smoothstep(.008,.055,length(r))),vec3(0.0)),1.0);return;}
  if(uStage==2){vec3 n=texture(uCurrent,uv+vec2(uTexel.x,0.0)).rgb,s=texture(uCurrent,uv-vec2(uTexel.x,0.0)).rgb,e=texture(uCurrent,uv+vec2(0.0,uTexel.y)).rgb,w=texture(uCurrent,uv-vec2(0.0,uTexel.y)).rgb;float d=lum(c)-(lum(n)+lum(s)+lum(e)+lum(w))*.25;float g=smoothstep(.16,.38,avgY)*(1.0-smoothstep(.22,.72,max(motion,pan)))*uVivid;vec3 o=c+vec3(d/(1.0+abs(d)/.035)*.12*g)+(c-(n+s+e+w)*.25)*.08;fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
  if(uStage==5){fragColor=vec4(c,1.0);return;}
- float y=max(lum(c),1e-5),toe=.012+.988*(y/(y+.055));vec3 o=c*(toe/y);float mx=max(o.r,max(o.g,o.b));
- if(mx>.72){float t=mx-.72,roll=.72+.28*(t/(t+.28)),white=clamp((mx-.88)/.45,0.0,1.0);o=mix(o,vec3(mx),white*.65)*(roll/max(mx,1e-5));}
+ float y=max(lum(c),1e-5);
+ // Anchored toe: preserve true black and decay shadow lift to identity in bright scenes.
+ float lowLight=1.0-smoothstep(.18,.42,avgY);
+ float toe=y+0.006*lowLight*smoothstep(.004,.08,y)*(1.0-y);
+ vec3 o=c*(toe/y);float mx=max(o.r,max(o.g,o.b));
+ if(mx>.72){float t=mx-.72,roll=.72+.28*(t/(t+.28)),white=clamp((mx-.88)/.45,0.0,1.0);o=mix(o,vec3(mx),white*.18)*(roll/max(mx,1e-5));}
  float d=(hash12(floor(gl_FragCoord.xy))-.5)/1023.0;fragColor=vec4(clamp(max(o+vec3(d),vec3(0.0)),0.0,1.0),1.0);
 }
 """.trimIndent()
