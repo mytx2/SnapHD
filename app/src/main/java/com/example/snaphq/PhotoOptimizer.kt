@@ -30,6 +30,73 @@ import java.nio.FloatBuffer
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+
+/**
+ * Pure, JVM-testable ISO 21496-1 GainMap parameter handling. The shader consumes
+ * inverse gamma and logarithmic ratios produced here; gain samples stay linear
+ * scalar data and must never pass through an sRGB transfer function.
+ */
+internal object PhotoHdrMath {
+    data class GainMapParams(
+        val inverseGamma: FloatArray,
+        val logRatioMin: FloatArray,
+        val logRatioMax: FloatArray,
+        val epsilonSdr: FloatArray,
+        val epsilonHdr: FloatArray,
+        val virtualSdrHeadroom: Float
+    )
+
+    fun sanitizeGainMap(
+        gamma: FloatArray, ratioMin: FloatArray, ratioMax: FloatArray,
+        epsilonSdr: FloatArray, epsilonHdr: FloatArray,
+        hdrHeadroom: Float, sdrHeadroom: Float
+    ): GainMapParams {
+        require(gamma.size == 3 && ratioMin.size == 3 && ratioMax.size == 3)
+        require(epsilonSdr.size == 3 && epsilonHdr.size == 3)
+        val inv = FloatArray(3)
+        val lo = FloatArray(3)
+        val hi = FloatArray(3)
+        val es = FloatArray(3)
+        val eh = FloatArray(3)
+        for (i in 0..2) {
+            val g = gamma[i].takeIf { it.isFinite() }?.coerceIn(0.1f, 4f) ?: 1f
+            val rMin = ratioMin[i].takeIf { it.isFinite() }?.coerceIn(1f / 64f, 64f) ?: 1f
+            val rMaxRaw = ratioMax[i].takeIf { it.isFinite() }?.coerceIn(1f / 64f, 64f) ?: rMin
+            val rMax = maxOf(rMin, rMaxRaw)
+            inv[i] = 1f / g
+            lo[i] = kotlin.math.ln(rMin)
+            hi[i] = kotlin.math.ln(rMax)
+            es[i] = epsilonSdr[i].takeIf { it.isFinite() }?.coerceIn(0f, 0.1f) ?: 0f
+            eh[i] = epsilonHdr[i].takeIf { it.isFinite() }?.coerceIn(0f, 0.1f) ?: 0f
+        }
+        val denominator = hdrHeadroom - sdrHeadroom
+        val w = if (!denominator.isFinite() || denominator < 1e-4f) 0f
+            else (2f - sdrHeadroom) / denominator
+        return GainMapParams(inv, lo, hi, es, eh, w.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f)
+    }
+
+    data class DetailParams(val uAF: Float, val uAC: Float, val uToeA: Float, val uSigma0: Float)
+
+    fun detailParams(iso: Int, pixelCount: Long): DetailParams = DetailParams(
+        uAF = 0.22f.coerceIn(0f, 0.55f),
+        uAC = if (pixelCount > 26_000_000L) 0f else 0.30f.coerceIn(0f, 0.80f),
+        uToeA = 0.006f.coerceIn(0f, 0.012f),
+        uSigma0 = (0.0025f + 3.0e-6f * iso.coerceAtLeast(0)).coerceIn(0.003f, 0.016f)
+    )
+
+    /** Expands ALPHA_8 scalar pixels to opaque grayscale RGBA bytes, honoring row stride. */
+    fun expandAlpha8ToRgba(alpha: ByteArray, width: Int, height: Int, rowStride: Int): ByteArray {
+        require(width > 0 && height > 0 && rowStride >= width && alpha.size >= rowStride * height)
+        val out = ByteArray(width * height * 4)
+        var p = 0
+        for (y in 0 until height) for (x in 0 until width) {
+            val v = alpha[y * rowStride + x]
+            out[p++] = v; out[p++] = v; out[p++] = v; out[p++] = 0xff.toByte()
+        }
+        return out
+    }
+}
+
 object PhotoOptimizer {
 
 
@@ -616,34 +683,48 @@ private class PhotoGlSession(
      * and hardware bitmap configurations.
      */
     private fun uploadBitmapToRgba8Texture(textureId: Int, src: Bitmap) {
-        val safeBmp = if (src.config == Bitmap.Config.ARGB_8888) {
-            src
-        } else {
-            val copied = try {
-                src.copy(Bitmap.Config.ARGB_8888, false)
-            } catch (_: Throwable) {
-                null
-            }
-            copied ?: Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888).also { target ->
-                Canvas(target).drawBitmap(src, 0f, 0f, null)
-            }
-        }
-        val ownsSafeBitmap = safeBmp !== src
+        // ALPHA_8 is a scalar plane (not an RGBA bitmap). Canvas compositing it
+        // onto ARGB_8888 can produce black RGB, so expand its bytes explicitly.
+        val software = if (src.config == Bitmap.Config.HARDWARE) {
+            src.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw IllegalStateException("Unable to copy HARDWARE bitmap to software")
+        } else src
+        val ownsSoftware = software !== src
         try {
-            val w = safeBmp.width
-            val h = safeBmp.height
-            val byteCount = Math.multiplyExact(Math.multiplyExact(w, h), 4)
-            val buffer = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
-            safeBmp.copyPixelsToBuffer(buffer)
-            buffer.rewind()
-
+            val w = software.width
+            val h = software.height
+            val rgba = ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(w, h), 4))
+                .order(ByteOrder.nativeOrder())
+            if (software.config == Bitmap.Config.ALPHA_8) {
+                val stride = software.rowBytes
+                val alpha = ByteBuffer.allocateDirect(Math.multiplyExact(stride, h))
+                software.copyPixelsToBuffer(alpha)
+                alpha.rewind()
+                for (y in 0 until h) for (x in 0 until w) {
+                    val a = alpha.get(y * stride + x)
+                    rgba.put(a).put(a).put(a).put(0xff.toByte())
+                }
+            } else {
+                val safeBmp = if (software.config == Bitmap.Config.ARGB_8888) software
+                    else software.copy(Bitmap.Config.ARGB_8888, false)
+                        ?: throw IllegalStateException("Unable to convert bitmap to ARGB_8888")
+                val ownsSafe = safeBmp !== software
+                try {
+                    safeBmp.copyPixelsToBuffer(rgba)
+                } finally {
+                    if (ownsSafe && !safeBmp.isRecycled) safeBmp.recycle()
+                }
+            }
+            rgba.rewind()
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
             GLES30.glTexImage2D(
                 GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
-                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buffer
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rgba
             )
+            checkGlError("RGBA bitmap upload")
         } finally {
-            if (ownsSafeBitmap && !safeBmp.isRecycled) safeBmp.recycle()
+            if (ownsSoftware && !software.isRecycled) software.recycle()
         }
     }
 
