@@ -701,8 +701,8 @@ void main() {
                     + abs(dot(cp2, vec3(0.2126, 0.7152, 0.0722)) - ym)
                     + abs(dot(cm3, vec3(0.2126, 0.7152, 0.0722)) - ym)) * 0.2;
     float darkFlat = (1.0 - smoothstep(0.035, 0.16, y0))
-                   * (1.0 - smoothstep(0.002, 0.018, localVar));
-    filtered = mix(filtered, localMean, 0.16 * darkFlat);
+                   * (1.0 - smoothstep(0.003, 0.028, localVar));
+    filtered = mix(filtered, localMean, 0.22 * darkFlat);
 
     if (uUseLimit > 0) {
         ivec2 maxOrig = textureSize(uOrigTex, 0) - 1;
@@ -828,7 +828,7 @@ float flatnessOf(float sigma, float T, float lo, float hi) {
 
 float deadZoneWeight(float mag, float T, float flatK) {
     float teff = T * flatK + K_EPS;
-    return smoothstep(0.6 * teff, 1.9 * teff, mag);
+    return smoothstep(0.9 * teff, 2.4 * teff, mag);
 }
 
 float limitDelta(float delta, float base) {
@@ -899,7 +899,7 @@ void main() {
 
     float dPerc = abs(d) / max(2.0 * yC, 0.05);
     float w = deadZoneWeight(dPerc, T, flatK);
-    float shadowFineGate = smoothstep(0.12, 0.32, yC);
+    float shadowFineGate = smoothstep(0.18, 0.42, yC);
     float g = mix(-P3_CORE, uGain * rdoMask * phi * shadowFineGate, w);
 
     vec3 base = expandPolyphase(uCoarseTex, coord);
@@ -1007,7 +1007,7 @@ float flatnessOf(float sigma, float T, float lo, float hi) {
 
 float deadZoneWeight(float mag, float T, float flatK) {
     float teff = T * flatK + K_EPS;
-    return smoothstep(0.6 * teff, 1.9 * teff, mag);
+    return smoothstep(0.9 * teff, 2.4 * teff, mag);
 }
 
 float limitDelta(float delta, float base) {
@@ -1031,13 +1031,13 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
     float w         = deadZoneWeight(abs(detailRaw), T, flatK);
 
     float midMask   = 4.0 * L * (1.0 - L);
-    float shadowDetailGate = smoothstep(0.06, 0.24, L);
+    float shadowDetailGate = smoothstep(0.10, 0.30, L);
     float mcGain    = (uMicroContrast * midMask + K_SHADOW_MC * win) * edgeGuard * shadowDetailGate;
     float g         = mix(-P4_CORE, mcGain, w);
 
     float fine      = L - lumaFine;
     fine            = fine / (1.0 + abs(fine) / 0.04);
-    float flatFineGate = mix(0.22, 1.0, 1.0 - flatK);
+    float flatFineGate = mix(0.08, 1.0, 1.0 - flatK);
     float fineGain  = uGain0 * midMask * w * edgeGuard * flatFineGate * shadowDetailGate;
 
     float sCurve    = K_SCURVE * L * (1.0 - L) * (L - K_PIVOT);
@@ -1348,8 +1348,8 @@ void main() {
     float flatMotionGate = 1.0 - smoothstep(0.003, 0.025, localGrad);
     float darkMotionGate = 1.0 - smoothstep(0.08, 0.24, lxC);
     float motionFineGate = (1.0 - staticConf) * flatMotionGate
-                         * (0.10 + 0.12 * darkMotionGate);
-    outColor = mix(outColor, localMean, clamp(motionFineGate, 0.0, 0.22));
+                         * (0.18 + 0.20 * darkMotionGate);
+    outColor = mix(outColor, localMean, clamp(motionFineGate, 0.0, 0.36));
 
     fragColor = vec4(clamp(outColor, 0.0, MAX_HALF), 1.0);
 }
@@ -1930,6 +1930,10 @@ private class TranscodeSession(
     private var gridOriginUs = -1L
     private var lastFrameUs = Long.MIN_VALUE
     private var emittedFrames = 0L
+    private var encodedVideoFrames = 0L
+    private var firstEncodedPtsUs = Long.MIN_VALUE
+    private var lastEncodedPtsUs = Long.MIN_VALUE
+    private var encodedOutputLevel = "unknown"
     private val mvpMatrix = FloatArray(16)
     private val texMatrix = FloatArray(16)
 
@@ -2161,51 +2165,23 @@ private class TranscodeSession(
     }
 
     private fun resolveAdaptiveFps() {
-        val stats = streamStats
-        if (stats == null) {
-            outFps = 60
-        } else if (stats.srcFps < 50.0) {
-            outFps = 30
-        } else if (!stats.gridClean) {
-            outFps = 60
+        val declaredFps = if (inputVideoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+            inputVideoFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
         } else {
-            val probeResult = runTemporalProbe()
-
-            if (hdrType > 0) {
-                try {
-                    val of = decoder?.outputFormat
-                    if (of != null && of.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                        hdrType = when (of.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
-                            MediaFormat.COLOR_TRANSFER_ST2084 -> 1
-                            MediaFormat.COLOR_TRANSFER_HLG -> 2
-                            else -> 0
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            val codecFactor = FpsAuto.codecFactorFor(inputVideoFormat.getString(MediaFormat.KEY_MIME))
-            outFps = FpsAuto.decide(
-                stats = stats,
-                srcW = codedWidth,
-                srcH = codedHeight,
-                outW = outWidth,
-                outH = outHeight,
-                codecFactor = codecFactor,
-                probe = probeResult
-            )
-            if (outFps == 30 && probeResult.luma >= 0.18) {
-                useDropBlend = true
-                blendTauX = maxOf(0.01f, 1.5f * probeResult.sadMedian)
-                blendTauY = maxOf(0.03f, 4.0f * probeResult.sadMedian)
-            }
+            0
+        }
+        val measuredFps = streamStats?.srcFps ?: 0.0
+        val sourceFps = if (measuredFps > 0.0 && measuredFps.isFinite()) {
+            measuredFps
+        } else {
+            declaredFps.toDouble()
         }
 
-        if (outFps == 30 && stats != null && stats.srcFps >= 50.0 && stats.gridClean) {
-            frameGrid2to1 = FrameGrid2to1(stats.firstPtsUs, stats.stepUs)
-        }
-
+        // Prefer the extractor's median PTS delta when available.
+        // Preserve real 50/59.94/60fps sources; never upsample a 30fps source.
+        outFps = if (sourceFps >= 50.0) 60 else 30
+        frameGrid2to1 = null
+        useDropBlend = false
         bitRate = if (outFps == 60) 9_500_000 else 7_500_000
     }
 
@@ -2367,6 +2343,11 @@ private class TranscodeSession(
         videoTrackIndex = mux.addTrack(videoOutputFormat)
         val audio = audioSource
         if (audio != null) audioTrackIndex = mux.addTrack(audio.format)
+        encodedOutputLevel = if (videoOutputFormat.containsKey(MediaFormat.KEY_LEVEL)) {
+            videoOutputFormat.getInteger(MediaFormat.KEY_LEVEL).toString()
+        } else {
+            "unspecified"
+        }
         mux.start()
         muxerStarted = true
     }
@@ -2386,6 +2367,22 @@ private class TranscodeSession(
     private fun finishOutput(): Uri {
         encoder!!.signalEndOfInputStream()
         drainVideoEncoder(true)
+        val inputKeyFrameRate = if (inputVideoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+            inputVideoFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+        } else {
+            -1
+        }
+        val encodedDurationUs = if (encodedVideoFrames > 0L) {
+            (lastEncodedPtsUs - firstEncodedPtsUs).coerceAtLeast(0L) + 1_000_000L / outFps
+        } else {
+            0L
+        }
+        Log.i(
+            "SnapHD-fps",
+            "inputKeyFrameRate=$inputKeyFrameRate measuredExtractorFps=${streamStats?.srcFps ?: 0.0} " +
+                "outFps=$outFps encoderLevel=$encodedOutputLevel encodedOutputFrames=$encodedVideoFrames " +
+                "encodedOutputDurationUs=$encodedDurationUs"
+        )
         if (!muxerStarted) throw IllegalStateException("No video frames were encoded")
         writeAudioUpTo(Long.MAX_VALUE)
 
@@ -2443,6 +2440,9 @@ private class TranscodeSession(
         )
         f.setInteger(MediaFormat.KEY_BIT_RATE, requestedBps)
         f.setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            f.setInteger(MediaFormat.KEY_OPERATING_RATE, outFps)
+        }
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
         f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
@@ -2481,7 +2481,6 @@ private class TranscodeSession(
                 }
             }
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
-            f.setInteger(MediaFormat.KEY_OPERATING_RATE, outFps)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
@@ -2587,6 +2586,9 @@ private class TranscodeSession(
                     data.position(encoderInfo.offset)
                     data.limit(encoderInfo.offset + encoderInfo.size)
                     muxer!!.writeSampleData(videoTrackIndex, data, encoderInfo)
+                    encodedVideoFrames++
+                    if (firstEncodedPtsUs == Long.MIN_VALUE) firstEncodedPtsUs = encoderInfo.presentationTimeUs
+                    lastEncodedPtsUs = encoderInfo.presentationTimeUs
                     writeAudioUpTo(encoderInfo.presentationTimeUs)
                 }
                 val eos = (encoderInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
