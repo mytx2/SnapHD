@@ -394,12 +394,21 @@ private class V8FboAliasPlan private constructor(
     }
 }
 
-private class FboPool(private val plan: V8FboAliasPlan, private val halfFloatSupported: Boolean) {
+private class FboPool(private val plan: V8FboAliasPlan) {
     private val n = plan.slotDims.size
     private val tex = IntArray(n)
     private val fbo = IntArray(n)
     private val discard = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
     private var created = false
+    private var rgba16fSlots = 0
+
+    val allocationFormat: String
+        get() = when {
+            n == 0 -> "none"
+            rgba16fSlots == n -> "RGBA16F"
+            rgba16fSlots == 0 -> "RGBA8"
+            else -> "MIXED(RGBA16F=$rgba16fSlots,RGBA8=${n - rgba16fSlots})"
+        }
 
     fun create() {
         if (n == 0) return
@@ -413,16 +422,18 @@ private class FboPool(private val plan: V8FboAliasPlan, private val halfFloatSup
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D, 0, if (halfFloatSupported) GLES30.GL_RGBA16F else GLES30.GL_RGBA8, w, h, 0,
-                GLES30.GL_RGBA, if (halfFloatSupported) GLES30.GL_HALF_FLOAT else GLES30.GL_UNSIGNED_BYTE, null
-            )
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[s])
             GLES30.glFramebufferTexture2D(
                 GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
                 GLES30.GL_TEXTURE_2D, tex[s], 0
             )
-            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
+            )
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                rgba16fSlots++
+            } else {
                 Log.w("SnapHD-v8", "FBO fell back to RGBA8 for ${w}x${h}")
                 GLES30.glTexImage2D(
                     GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
@@ -1340,7 +1351,7 @@ const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 vec3 linearToBt709(vec3 c) {
     c = clamp(c, 0.0, 1.0);
     vec3 lo = 4.5 * c;
-    vec3 hi = 1.099 * pow(c, vec3(0.45)) - 0.099;
+    vec3 hi = 1.099 * pow(max(c, vec3(1e-6)), vec3(0.45)) - 0.099;
     return mix(lo, hi, greaterThanEqual(c, vec3(0.018)));
 }
 
@@ -1994,7 +2005,6 @@ private class TranscodeSession(
     private var adaptiveDtLoc = 0
     private var adaptiveTexelLoc = 0
     private var adaptiveVividLoc = 0
-    private var halfFloatRenderable = false
     private var currentFrameDt = 1f / 30f
     private var lastSurfaceTimestampNs = 0L
     private var blitProgram = 0
@@ -2797,7 +2807,6 @@ private class TranscodeSession(
         bTexCoordLoc = GLES20.glGetAttribLocation(blitProgram, "aTextureCoord")
         bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
 
-        halfFloatRenderable = (GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: "").contains("EXT_color_buffer_half_float")
         val useWiener = options.colorPreset == ColorPreset.SNAPHD_VIVID
 
         val dims = HashMap<String, IntArray>().apply {
@@ -2846,7 +2855,7 @@ private class TranscodeSession(
             if (useDropBlend) add("hold")
         }
         val plan = V8FboAliasPlan.build(passes, dims, pinned)
-        fboPool = FboPool(plan, halfFloatRenderable).also { it.create() }
+        fboPool = FboPool(plan).also { it.create() }
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -2993,6 +3002,9 @@ private class TranscodeSession(
         GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         runAdaptiveStage(pool, "PA", "G0", oldHistory, newStats, 0, hasPrevFrame)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, pool.texOf("G0"))
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         runAdaptiveStage(pool, "PB", "PA", oldHistory, newStats, 1, hasPrevFrame)
         runAdaptiveStage(pool, "PC", "PB", oldHistory, newStats, 2, hasPrevFrame)
         runAdaptiveStage(pool, "PD", "PC", oldHistory, newStats, 3, hasPrevFrame)
@@ -3002,6 +3014,14 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("PD")); GLES20.glUniform1i(bTexLoc, 0)
         drawQuad(bPositionLoc, bTexCoordLoc); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         pingIdx = 1 - pingIdx; hasPrevFrame = true
+    }
+
+    private fun colorTag(format: MediaFormat, key: String): String {
+        return try {
+            if (format.containsKey(key)) format.getInteger(key).toString() else "unset"
+        } catch (_: Exception) {
+            "unknown"
+        }
     }
 
     private fun buildCleanDecoderFormat(src: MediaFormat): MediaFormat {
@@ -3027,12 +3047,6 @@ private class TranscodeSession(
                 } catch (_: Exception) {
                 }
             }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hdrType > 0) {
-            clean.setInteger(
-                MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
-                MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-            )
         }
         val declaredMax = if (src.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
             src.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
@@ -3176,13 +3190,18 @@ private class TranscodeSession(
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val outFmt = dec.outputFormat
                 if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                    val outTransfer = outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
-                    hdrType = when (outTransfer) {
-                        MediaFormat.COLOR_TRANSFER_ST2084 -> 1
-                        MediaFormat.COLOR_TRANSFER_HLG -> 2
-                        else -> 0
+                    when (outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        MediaFormat.COLOR_TRANSFER_ST2084 -> hdrType = 1
+                        MediaFormat.COLOR_TRANSFER_HLG -> hdrType = 2
+                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> hdrType = 0
                     }
                 }
+                Log.i(
+                    "SnapHD-color",
+                    "in(std=${colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_STANDARD)},range=${colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_RANGE)},transfer=${colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_TRANSFER)}) " +
+                        "out(std=${colorTag(outFmt, MediaFormat.KEY_COLOR_STANDARD)},range=${colorTag(outFmt, MediaFormat.KEY_COLOR_RANGE)},transfer=${colorTag(outFmt, MediaFormat.KEY_COLOR_TRANSFER)}) " +
+                        "hdrType=$hdrType fbo=${fboPool?.allocationFormat ?: "unknown"}"
+                )
             } else if (outIdx >= 0) {
                 idleLoops = 0
                 val validFrame = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
