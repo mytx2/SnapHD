@@ -692,6 +692,17 @@ void main() {
                   + W_C1 * (cm1 + cp1)
                   + W_C2 * (cm2 + cp2)
                   + W_C3 * (cm3 + cp3);
+    vec3 localMean = (c0.rgb + cm1 + cp1 + cm2 + cp2 + cm3 + cp3) * (1.0 / 7.0);
+    float y0 = dot(c0.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float ym = dot(localMean, vec3(0.2126, 0.7152, 0.0722));
+    float localVar = (abs(dot(cm1, vec3(0.2126, 0.7152, 0.0722)) - ym)
+                    + abs(dot(cp1, vec3(0.2126, 0.7152, 0.0722)) - ym)
+                    + abs(dot(cm2, vec3(0.2126, 0.7152, 0.0722)) - ym)
+                    + abs(dot(cp2, vec3(0.2126, 0.7152, 0.0722)) - ym)
+                    + abs(dot(cm3, vec3(0.2126, 0.7152, 0.0722)) - ym)) * 0.2;
+    float darkFlat = (1.0 - smoothstep(0.035, 0.16, y0))
+                   * (1.0 - smoothstep(0.002, 0.018, localVar));
+    filtered = mix(filtered, localMean, 0.16 * darkFlat);
 
     if (uUseLimit > 0) {
         ivec2 maxOrig = textureSize(uOrigTex, 0) - 1;
@@ -793,7 +804,7 @@ const float K_EPS = 2.0e-4;
 const float K_ROOM_SOFT = 0.02;
 const float P3_FLAT_LO = 0.35;
 const float P3_FLAT_HI = 1.40;
-const float P3_CORE = 0.02;
+const float P3_CORE = 0.028;
 const float P3_SAO_FLAT = 0.35;
 
 float lumaPerc(vec3 linRgb) {
@@ -817,7 +828,7 @@ float flatnessOf(float sigma, float T, float lo, float hi) {
 
 float deadZoneWeight(float mag, float T, float flatK) {
     float teff = T * flatK + K_EPS;
-    return smoothstep(0.4 * teff, 1.6 * teff, mag);
+    return smoothstep(0.6 * teff, 1.9 * teff, mag);
 }
 
 float limitDelta(float delta, float base) {
@@ -888,7 +899,8 @@ void main() {
 
     float dPerc = abs(d) / max(2.0 * yC, 0.05);
     float w = deadZoneWeight(dPerc, T, flatK);
-    float g = mix(-P3_CORE, uGain * rdoMask * phi, w);
+    float shadowFineGate = smoothstep(0.12, 0.32, yC);
+    float g = mix(-P3_CORE, uGain * rdoMask * phi * shadowFineGate, w);
 
     vec3 base = expandPolyphase(uCoarseTex, coord);
     vec3 recon = base + lap.rgb;
@@ -937,7 +949,7 @@ const float K_EPS         = 2.0e-4;
 const float K_ROOM_SOFT   = 0.02;
 const float P4_FLAT_LO    = 0.60;
 const float P4_FLAT_HI    = 2.20;
-const float P4_CORE       = 0.02;
+const float P4_CORE       = 0.028;
 const float K_SHADOW_MC   = 0.10;
 const float K_SCURVE      = 0.85;
 const float K_PIVOT       = 0.45;
@@ -995,7 +1007,7 @@ float flatnessOf(float sigma, float T, float lo, float hi) {
 
 float deadZoneWeight(float mag, float T, float flatK) {
     float teff = T * flatK + K_EPS;
-    return smoothstep(0.4 * teff, 1.6 * teff, mag);
+    return smoothstep(0.6 * teff, 1.9 * teff, mag);
 }
 
 float limitDelta(float delta, float base) {
@@ -1019,12 +1031,14 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
     float w         = deadZoneWeight(abs(detailRaw), T, flatK);
 
     float midMask   = 4.0 * L * (1.0 - L);
-    float mcGain    = (uMicroContrast * midMask + K_SHADOW_MC * win) * edgeGuard;
+    float shadowDetailGate = smoothstep(0.06, 0.24, L);
+    float mcGain    = (uMicroContrast * midMask + K_SHADOW_MC * win) * edgeGuard * shadowDetailGate;
     float g         = mix(-P4_CORE, mcGain, w);
 
     float fine      = L - lumaFine;
     fine            = fine / (1.0 + abs(fine) / 0.04);
-    float fineGain  = uGain0 * midMask * w * edgeGuard;
+    float flatFineGate = mix(0.22, 1.0, 1.0 - flatK);
+    float fineGain  = uGain0 * midMask * w * edgeGuard * flatFineGate * shadowDetailGate;
 
     float sCurve    = K_SCURVE * L * (1.0 - L) * (L - K_PIVOT);
     float lift      = uShadowLift * win * smoothstep(0.02, 0.07, L);
@@ -1320,6 +1334,22 @@ void main() {
 
     float alpha   = mix(1.0, uMinAlpha, staticConf);
     vec3 outColor = mix(clippedHistLin, currLin, alpha);
+
+    vec3 nL = sanitize(texelFetch(uCurrentFrame, clamp(c0 + ivec2(-1, 0), ivec2(0), maxCoord), 0).rgb);
+    vec3 nR = sanitize(texelFetch(uCurrentFrame, clamp(c0 + ivec2( 1, 0), ivec2(0), maxCoord), 0).rgb);
+    vec3 nU = sanitize(texelFetch(uCurrentFrame, clamp(c0 + ivec2(0, -1), ivec2(0), maxCoord), 0).rgb);
+    vec3 nD = sanitize(texelFetch(uCurrentFrame, clamp(c0 + ivec2(0,  1), ivec2(0), maxCoord), 0).rgb);
+    vec3 localMean = 0.25 * (nL + nR + nU + nD);
+    float yL = dot(toPerceptual(nL), LUMA709);
+    float yR = dot(toPerceptual(nR), LUMA709);
+    float yU = dot(toPerceptual(nU), LUMA709);
+    float yD = dot(toPerceptual(nD), LUMA709);
+    float localGrad = 0.5 * length(vec2(yR - yL, yD - yU));
+    float flatMotionGate = 1.0 - smoothstep(0.003, 0.025, localGrad);
+    float darkMotionGate = 1.0 - smoothstep(0.08, 0.24, lxC);
+    float motionFineGate = (1.0 - staticConf) * flatMotionGate
+                         * (0.10 + 0.12 * darkMotionGate);
+    outColor = mix(outColor, localMean, clamp(motionFineGate, 0.0, 0.22));
 
     fragColor = vec4(clamp(outColor, 0.0, MAX_HALF), 1.0);
 }
