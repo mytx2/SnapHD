@@ -394,11 +394,14 @@ private class V8FboAliasPlan private constructor(
     }
 }
 
+private data class LumaSummary(val average: Float, val min: Float, val max: Float)
+
 private class FboPool(private val plan: V8FboAliasPlan) {
     private val n = plan.slotDims.size
     private val tex = IntArray(n)
     private val fbo = IntArray(n)
     private val discard = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
+    private val slotRgba16f = BooleanArray(n)
     private var created = false
     private var rgba16fSlots = 0
 
@@ -433,6 +436,7 @@ private class FboPool(private val plan: V8FboAliasPlan) {
             )
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
                 rgba16fSlots++
+                slotRgba16f[s] = true
             } else {
                 Log.w("SnapHD-v8", "FBO fell back to RGBA8 for ${w}x${h}")
                 GLES30.glTexImage2D(
@@ -450,6 +454,62 @@ private class FboPool(private val plan: V8FboAliasPlan) {
     }
 
     fun texOf(name: String): Int = tex[plan.slotOf[name]!!]
+
+    private fun readLumaAt(slot: Int, x: Int, y: Int): Float {
+        if (slotRgba16f[slot]) {
+            val pixel = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            GLES30.glReadPixels(x, y, 1, 1, GLES30.GL_RGBA, GLES30.GL_FLOAT, pixel)
+            val rgba = FloatArray(4)
+            pixel.position(0)
+            pixel.get(rgba)
+            return 0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2]
+        }
+        val pixel = ByteBuffer.allocateDirect(4)
+        GLES30.glReadPixels(x, y, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixel)
+        return 0.2126f * (pixel.get(0).toInt() and 0xFF) / 255f +
+            0.7152f * (pixel.get(1).toInt() and 0xFF) / 255f +
+            0.0722f * (pixel.get(2).toInt() and 0xFF) / 255f
+    }
+
+    fun readLumaGrid(name: String, distributed: Boolean): LumaSummary {
+        val slot = plan.slotOf[name]!!
+        val w = plan.slotDims[slot][0]
+        val h = plan.slotDims[slot][1]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[slot])
+        var sum = 0f
+        var minY = Float.POSITIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (j in 0 until 4) {
+            for (i in 0 until 4) {
+                val x = if (distributed) (((i + 0.5f) / 4f) * w).toInt().coerceIn(0, w - 1)
+                    else (w / 2 - 2 + i).coerceIn(0, w - 1)
+                val y = if (distributed) (((j + 0.5f) / 4f) * h).toInt().coerceIn(0, h - 1)
+                    else (h / 2 - 2 + j).coerceIn(0, h - 1)
+                val value = readLumaAt(slot, x, y)
+                sum += value
+                minY = minOf(minY, value)
+                maxY = maxOf(maxY, value)
+            }
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return LumaSummary(sum / 16f, minY, maxY)
+    }
+
+    fun readRed(name: String): Float {
+        val slot = plan.slotOf[name]!!
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[slot])
+        val value = if (slotRgba16f[slot]) {
+            val pixel = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            GLES30.glReadPixels(0, 0, 1, 1, GLES30.GL_RGBA, GLES30.GL_FLOAT, pixel)
+            pixel.get(0)
+        } else {
+            val pixel = ByteBuffer.allocateDirect(4)
+            GLES30.glReadPixels(0, 0, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixel)
+            (pixel.get(0).toInt() and 0xFF) / 255f
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return value
+    }
 
     fun beginWrite(name: String) {
         val s = plan.slotOf[name]!!
@@ -1887,13 +1947,13 @@ void main(){
   y/=16.0;m/=16.0;if(uHistoryValid==0){fragColor=vec4(y,0.0,0.0,1.0);return;}float a=1.0-exp(-clamp(uDt,1.0/120.0,1.0/15.0)*3.0);
   fragColor=vec4(mix(st.r,y,a),mix(st.g,clamp(m/.075,0.0,1.0),a),mix(st.b,smoothstep(.035,.095,m),a),1.0);return;
  }
- if(uStage==0){vec3 b=textureLod(uCurrent,uv,2.0).rgb;float y=lum(c),yb=lum(b);float sceneDark=1.0-smoothstep(.18,.42,avgY);float f=(1.0-smoothstep(.012,.055,abs(y-yb)))*(1.0-smoothstep(.08,.42,y))*sceneDark;vec3 o=mix(c,vec3(y)+(c-vec3(y))*.38,clamp(f*.62,0.0,.62));fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
+ if(uStage==0){vec3 b=textureLod(uCurrent,uv,2.0).rgb;float y=lum(c),yb=lum(b);float sceneDark=1.0-smoothstep(.015,.06,avgY);float f=(1.0-smoothstep(.008,.035,abs(y-yb)))*(1.0-smoothstep(.01,.08,y))*sceneDark;vec3 o=mix(c,vec3(y)+(c-vec3(y))*.78,clamp(f*.35,0.0,.35));fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
  if(uStage==1){vec3 h=max(texture(uHistory,uv).rgb,vec3(0.0));float rgbDelta=max(max(abs(c.r-h.r),abs(c.g-h.g)),abs(c.b-h.b));float mm=clamp(max(abs(lum(c)-lum(h)),rgbDelta)*8.0+motion*.70,0.0,1.0);float w=(uHistoryValid==1)?(.76*(1.0-smoothstep(.045,.24,mm))*(1.0-pan)):0.0;h=clamp(h,max(c-vec3(.045),vec3(0.0)),c+vec3(.045));vec3 b=mix(c,h,w),r=c-b;fragColor=vec4(max(b+r*mix(.78,.96,smoothstep(.008,.055,length(r))),vec3(0.0)),1.0);return;}
  if(uStage==2){vec3 n=texture(uCurrent,uv+vec2(uTexel.x,0.0)).rgb,s=texture(uCurrent,uv-vec2(uTexel.x,0.0)).rgb,e=texture(uCurrent,uv+vec2(0.0,uTexel.y)).rgb,w=texture(uCurrent,uv-vec2(0.0,uTexel.y)).rgb;float d=lum(c)-(lum(n)+lum(s)+lum(e)+lum(w))*.25;float g=smoothstep(.16,.38,avgY)*(1.0-smoothstep(.22,.72,max(motion,pan)))*uVivid;vec3 o=c+vec3(d/(1.0+abs(d)/.035)*.12*g)+(c-(n+s+e+w)*.25)*.08;fragColor=vec4(max(o,vec3(0.0)),1.0);return;}
  if(uStage==5){fragColor=vec4(c,1.0);return;}
  float y=max(lum(c),1e-5);
  // Anchored toe: preserve true black and decay shadow lift to identity in bright scenes.
- float lowLight=1.0-smoothstep(.18,.42,avgY);
+ float lowLight=1.0-smoothstep(.015,.06,avgY);
  float toe=y+0.006*lowLight*smoothstep(.004,.08,y)*(1.0-y);
  vec3 o=c*(toe/y);float mx=max(o.r,max(o.g,o.b));
  if(mx>.72){float t=mx-.72,roll=.72+.28*(t/(t+.28)),white=clamp((mx-.88)/.45,0.0,1.0);o=mix(o,vec3(mx),white*.18)*(roll/max(mx,1e-5));}
@@ -1929,6 +1989,9 @@ private class TranscodeSession(
     private var videoStartUs = 0L
     private var durationUs = 0L
     private var hdrType = 0
+    private var decoderOutputFormat: MediaFormat? = null
+    private var encoderOutputFormat: MediaFormat? = null
+    private var diagnosticDone = false
     private var lastReportedPercent = -2
 
     private var streamStats: StreamStats? = null
@@ -2208,18 +2271,10 @@ private class TranscodeSession(
         } else {
             val probeResult = runTemporalProbe()
 
-            if (hdrType > 0) {
-                try {
-                    val of = decoder?.outputFormat
-                    if (of != null && of.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                        hdrType = when (of.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
-                            MediaFormat.COLOR_TRANSFER_ST2084 -> 1
-                            MediaFormat.COLOR_TRANSFER_HLG -> 2
-                            else -> 0
-                        }
-                    }
-                } catch (_: Exception) {
-                }
+            try {
+                val of = decoder?.outputFormat
+                if (of != null) updateHdrTypeFrom(of)
+            } catch (_: Exception) {
             }
 
             val codecFactor = FpsAuto.codecFactorFor(inputVideoFormat.getString(MediaFormat.KEY_MIME))
@@ -2401,6 +2456,7 @@ private class TranscodeSession(
         Log.i(TAG, "encoder output format: $videoOutputFormat")
         if (muxerStarted) throw IllegalStateException("Encoder output format changed twice")
         val mux = muxer!!
+        encoderOutputFormat = videoOutputFormat
         videoTrackIndex = mux.addTrack(videoOutputFormat)
         val audio = audioSource
         if (audio != null) audioTrackIndex = mux.addTrack(audio.format)
@@ -2997,6 +3053,10 @@ private class TranscodeSession(
         val newStats = if (pingIdx == 0) "stats1" else "stats0"
         runPreSdrTo("G0", blendWithHold)
         runAdaptiveStage(pool, newStats, "G0", oldHistory, oldStats, 4, hasPrevFrame)
+        val captureFrameTen = !diagnosticDone && emittedFrames == 9L
+        val g0Patch = if (captureFrameTen) pool.readLumaGrid("G0", distributed = false) else null
+        val g0StatsGrid = if (captureFrameTen) pool.readLumaGrid("G0", distributed = true) else null
+        val statsAvgY = if (captureFrameTen) pool.readRed(newStats) else 0f
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, pool.texOf("G0"))
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
         GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
@@ -3008,6 +3068,11 @@ private class TranscodeSession(
         runAdaptiveStage(pool, "PB", "PA", oldHistory, newStats, 1, hasPrevFrame)
         runAdaptiveStage(pool, "PC", "PB", oldHistory, newStats, 2, hasPrevFrame)
         runAdaptiveStage(pool, "PD", "PC", oldHistory, newStats, 3, hasPrevFrame)
+        if (captureFrameTen) {
+            val pdPatch = pool.readLumaGrid("PD", distributed = false)
+            logFrameTenDiagnostic(pool, g0Patch!!, g0StatsGrid!!, statsAvgY, pdPatch)
+            diagnosticDone = true
+        }
         runAdaptiveStage(pool, newHistory, "PB", oldHistory, newStats, 5, hasPrevFrame)
         GLES20.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0); GLES20.glViewport(0, 0, outWidth, outHeight)
         GLES20.glUseProgram(blitProgram); GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -3016,12 +3081,43 @@ private class TranscodeSession(
         pingIdx = 1 - pingIdx; hasPrevFrame = true
     }
 
-    private fun colorTag(format: MediaFormat, key: String): String {
+    private fun colorTag(format: MediaFormat?, key: String): String {
+        if (format == null) return "unavailable"
         return try {
             if (format.containsKey(key)) format.getInteger(key).toString() else "unset"
         } catch (_: Exception) {
             "unknown"
         }
+    }
+
+    private fun updateHdrTypeFrom(format: MediaFormat) {
+        if (!format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) return
+        when (format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
+            MediaFormat.COLOR_TRANSFER_ST2084 -> hdrType = 1
+            MediaFormat.COLOR_TRANSFER_HLG -> hdrType = 2
+            MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> hdrType = 0
+        }
+    }
+
+    private fun logFrameTenDiagnostic(pool: FboPool, g0Patch: LumaSummary, g0StatsGrid: LumaSummary, statsAvgY: Float, pdPatch: LumaSummary) {
+        val statsMatchesG0 = abs(statsAvgY - g0StatsGrid.average) <= 0.02f
+        Log.i("SnapHD-diag",
+            "frame=10 input(std=" + colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_STANDARD) +
+            ",range=" + colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_RANGE) +
+            ",transfer=" + colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_TRANSFER) +
+            ") decoder(std=" + colorTag(decoderOutputFormat, MediaFormat.KEY_COLOR_STANDARD) +
+            ",range=" + colorTag(decoderOutputFormat, MediaFormat.KEY_COLOR_RANGE) +
+            ",transfer=" + colorTag(decoderOutputFormat, MediaFormat.KEY_COLOR_TRANSFER) +
+            ",hdrType=" + hdrType + ") fbo=" + pool.allocationFormat +
+            " encoder(std=" + colorTag(encoderOutputFormat, MediaFormat.KEY_COLOR_STANDARD) +
+            ",range=" + colorTag(encoderOutputFormat, MediaFormat.KEY_COLOR_RANGE) +
+            ",transfer=" + colorTag(encoderOutputFormat, MediaFormat.KEY_COLOR_TRANSFER) +
+            ") G0.patch4x4(avg=" + g0Patch.average + ",min=" + g0Patch.min + ",max=" + g0Patch.max +
+            ") G0.statsGrid4x4(avg=" + g0StatsGrid.average + ",min=" + g0StatsGrid.min + ",max=" + g0StatsGrid.max +
+            ") stats.avgY=" + statsAvgY + " statsMatchesG0Grid=" + statsMatchesG0 +
+            " statsDelta=" + (statsAvgY - g0StatsGrid.average) +
+            " PD.patch4x4(avg=" + pdPatch.average + ",min=" + pdPatch.min + ",max=" + pdPatch.max + ")"
+        )
     }
 
     private fun buildCleanDecoderFormat(src: MediaFormat): MediaFormat {
@@ -3189,13 +3285,8 @@ private class TranscodeSession(
             val outIdx = dec.dequeueOutputBuffer(info, TIMEOUT_US)
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val outFmt = dec.outputFormat
-                if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                    when (outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)) {
-                        MediaFormat.COLOR_TRANSFER_ST2084 -> hdrType = 1
-                        MediaFormat.COLOR_TRANSFER_HLG -> hdrType = 2
-                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> hdrType = 0
-                    }
-                }
+                decoderOutputFormat = outFmt
+                updateHdrTypeFrom(outFmt)
                 Log.i(
                     "SnapHD-color",
                     "in(std=${colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_STANDARD)},range=${colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_RANGE)},transfer=${colorTag(inputVideoFormat, MediaFormat.KEY_COLOR_TRANSFER)}) " +
