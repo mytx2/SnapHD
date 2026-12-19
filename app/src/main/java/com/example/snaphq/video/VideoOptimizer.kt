@@ -131,7 +131,8 @@ private data class StreamStats(
     val stepUs: Double,
     val srcFps: Double,
     val gridClean: Boolean,
-    val pBitsP75: Double
+    val pBitsP75: Double,
+    val syncTimesUs: LongArray = LongArray(0)
 )
 
 private object StreamScan {
@@ -141,6 +142,7 @@ private object StreamScan {
             extractor.setDataSource(context, uri, null)
             extractor.selectTrack(videoTrack)
             val ptsList = ArrayList<Long>()
+            val syncPtsList = ArrayList<Long>()
             val pFrameBits = ArrayList<Double>()
             val allFrameBits = ArrayList<Double>()
 
@@ -150,6 +152,7 @@ private object StreamScan {
                 val size = extractor.sampleSize
                 val flags = extractor.sampleFlags
                 ptsList.add(pts)
+                if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) syncPtsList.add(pts)
                 if (size > 0L) {
                     val bits = size * 8.0
                     allFrameBits.add(bits)
@@ -187,7 +190,8 @@ private object StreamScan {
                 stepUs = stepUs,
                 srcFps = srcFps,
                 gridClean = gridClean,
-                pBitsP75 = pBitsP75
+                pBitsP75 = pBitsP75,
+                syncTimesUs = syncPtsList.distinct().sorted().toLongArray()
             )
         } catch (_: Exception) {
             null
@@ -515,6 +519,7 @@ uniform vec2 uTexelSize;
 uniform float uDownRatio;
 uniform vec2 uUvMin;
 uniform vec2 uUvMax;
+uniform int uOutGamma;
 
 const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 const mat3 BT2020_TO_709 = mat3(
@@ -649,6 +654,11 @@ void main() {
         float d = abs(sqrt(max(dot(outLin, LUMA709), 1e-5)) - sqrt(max(dot(holdLin, LUMA709), 1e-5)));
         float w = 0.5 * (1.0 - smoothstep(uBlendTau.x, uBlendTau.y, d));
         outLin = mix(outLin, holdLin, w);
+    }
+    if (uOutGamma > 0) {
+        vec3 lo = 4.5 * outLin;
+        vec3 hi = 1.099 * pow(max(outLin, vec3(0.0)), vec3(0.45)) - 0.099;
+        outLin = mix(lo, hi, greaterThanEqual(outLin, vec3(0.018)));
     }
     fragColor = vec4(outLin, 1.0);
 }
@@ -2021,6 +2031,7 @@ private class TranscodeSession(
     private var pDownRatioLoc = 0
     private var pUvMinLoc = 0
     private var pUvMaxLoc = 0
+    private var pOutGammaLoc = -1
 
     private var wPosLoc = 0
     private var wTexLoc = 0
@@ -2736,6 +2747,7 @@ private class TranscodeSession(
         pDownRatioLoc = GLES20.glGetUniformLocation(preSdrProgram, "uDownRatio")
         pUvMinLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMin")
         pUvMaxLoc = GLES20.glGetUniformLocation(preSdrProgram, "uUvMax")
+        pOutGammaLoc = GLES20.glGetUniformLocation(preSdrProgram, "uOutGamma")
 
         wienerProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, WIENER_7TAP_SHADER)
         wPosLoc = GLES20.glGetAttribLocation(wienerProgram, "aPosition")
@@ -2977,6 +2989,7 @@ private class TranscodeSession(
         GLES20.glUniform1f(pDownRatioLoc, outStep)
         GLES20.glUniform2f(pUvMinLoc, uvMinX, uvMinY)
         GLES20.glUniform2f(pUvMaxLoc, uvMaxX, uvMaxY)
+        GLES20.glUniform1i(pOutGammaLoc, 0)
         GLES20.glUniformMatrix4fv(pMvpLoc, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(pTexLoc, 1, false, texMatrix, 0)
         drawQuad(pPositionLoc, pTexCoordLoc)
