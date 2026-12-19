@@ -140,9 +140,7 @@ private object StreamScan {
         return try {
             extractor.setDataSource(context, uri, null)
             extractor.selectTrack(videoTrack)
-            var firstPtsUs = -1L
-            var prevPtsUs = -1L
-            val deltas = ArrayList<Long>()
+            val ptsList = ArrayList<Long>()
             val pFrameBits = ArrayList<Double>()
             val allFrameBits = ArrayList<Double>()
 
@@ -151,11 +149,7 @@ private object StreamScan {
                 if (pts < 0L) break
                 val size = extractor.sampleSize
                 val flags = extractor.sampleFlags
-                if (firstPtsUs < 0L) firstPtsUs = pts
-                if (prevPtsUs >= 0L && pts > prevPtsUs) {
-                    deltas.add(pts - prevPtsUs)
-                }
-                if (pts > prevPtsUs) prevPtsUs = pts
+                ptsList.add(pts)
                 if (size > 0L) {
                     val bits = size * 8.0
                     allFrameBits.add(bits)
@@ -166,9 +160,17 @@ private object StreamScan {
                 if (!extractor.advance()) break
             }
 
-            if (firstPtsUs < 0L || deltas.size < 4) return null
-            val sortedDeltas = deltas.sorted()
-            val stepUs = sortedDeltas[sortedDeltas.size / 2].toDouble().coerceAtLeast(1_000.0)
+            if (ptsList.size < 5) return null
+            ptsList.sort()
+            val firstPtsUs = ptsList.first()
+            val deltas = ArrayList<Long>(ptsList.size - 1)
+            for (i in 1 until ptsList.size) {
+                val deltaUs = ptsList[i] - ptsList[i - 1]
+                if (deltaUs > 0L) deltas.add(deltaUs)
+            }
+            if (deltas.size < 4) return null
+            deltas.sort()
+            val stepUs = deltas[deltas.size / 2].toDouble().coerceAtLeast(1_000.0)
             val srcFps = 1_000_000.0 / stepUs
             val cleanCount = deltas.count { abs(it - stepUs) <= stepUs * 0.15 }
             val gridClean = cleanCount.toDouble() / deltas.size.toDouble() >= 0.85
@@ -695,14 +697,16 @@ void main() {
     vec3 localMean = (c0.rgb + cm1 + cp1 + cm2 + cp2 + cm3 + cp3) * (1.0 / 7.0);
     float y0 = dot(c0.rgb, vec3(0.2126, 0.7152, 0.0722));
     float ym = dot(localMean, vec3(0.2126, 0.7152, 0.0722));
-    float localVar = (abs(dot(cm1, vec3(0.2126, 0.7152, 0.0722)) - ym)
+    float localVar = (abs(y0 - ym)
+                    + abs(dot(cm1, vec3(0.2126, 0.7152, 0.0722)) - ym)
                     + abs(dot(cp1, vec3(0.2126, 0.7152, 0.0722)) - ym)
                     + abs(dot(cm2, vec3(0.2126, 0.7152, 0.0722)) - ym)
                     + abs(dot(cp2, vec3(0.2126, 0.7152, 0.0722)) - ym)
-                    + abs(dot(cm3, vec3(0.2126, 0.7152, 0.0722)) - ym)) * 0.2;
-    float darkFlat = (1.0 - smoothstep(0.035, 0.16, y0))
-                   * (1.0 - smoothstep(0.003, 0.028, localVar));
-    filtered = mix(filtered, localMean, 0.22 * darkFlat);
+                    + abs(dot(cm3, vec3(0.2126, 0.7152, 0.0722)) - ym)
+                    + abs(dot(cp3, vec3(0.2126, 0.7152, 0.0722)) - ym)) * (1.0 / 7.0);
+    float lvNoise = 0.003 + 0.004 * sqrt(clamp(ym, 0.0, 1.0));
+    float flatW   = 1.0 - smoothstep(lvNoise, 0.028, localVar);
+    filtered = mix(filtered, localMean, 0.45 * flatW);
 
     if (uUseLimit > 0) {
         ivec2 maxOrig = textureSize(uOrigTex, 0) - 1;
@@ -805,6 +809,7 @@ const float K_ROOM_SOFT = 0.02;
 const float P3_FLAT_LO = 0.35;
 const float P3_FLAT_HI = 1.40;
 const float P3_CORE = 0.028;
+const float P3_CORE_FLAT = 0.40;
 const float P3_SAO_FLAT = 0.35;
 
 float lumaPerc(vec3 linRgb) {
@@ -891,7 +896,7 @@ void main() {
     float d0 = abs(dot(texelFetch(uL0Tex, clamp(l0Coord, ivec2(0), maxL0), 0).rgb, LUMA709));
 
     float bitThrottle = 1.0 / (1.0 + (d0 / max(uHighClip, 1e-5)) * (d0 / max(uHighClip, 1e-5)));
-    float lumMask = smoothstep(0.02, 0.14, yC) * smoothstep(0.98, 0.82, yC);
+    float lumMask = smoothstep(0.02, 0.14, yC) * (1.0 - smoothstep(0.82, 0.98, yC));
     float rdoMask = bitThrottle * lumMask;
 
     float u = abs(d) / max(uSigmaR, 1e-5);
@@ -900,10 +905,14 @@ void main() {
     float dPerc = abs(d) / max(2.0 * yC, 0.05);
     float w = deadZoneWeight(dPerc, T, flatK);
     float shadowFineGate = smoothstep(0.18, 0.42, yC);
-    float g = mix(-P3_CORE, uGain * rdoMask * phi * shadowFineGate, w);
+    float coreK = mix(P3_CORE, P3_CORE_FLAT, flatK);
+    float g = mix(-coreK, uGain * rdoMask * phi * shadowFineGate, w);
 
     vec3 base = expandPolyphase(uCoarseTex, coord);
-    vec3 recon = base + lap.rgb;
+    vec3 lapC = lap.rgb - vec3(d);
+    float cKeep = 1.0 - 0.60 * flatK * (1.0 - w)
+                * (1.0 - smoothstep(0.012, 0.045, length(lapC)));
+    vec3 recon = base + vec3(d) + lapC * cKeep;
     float yBase = clamp(dot(recon, LUMA709), 0.0, 1.0);
     float addLuma = limitDelta(d * g, yBase);
 
@@ -950,6 +959,7 @@ const float K_ROOM_SOFT   = 0.02;
 const float P4_FLAT_LO    = 0.60;
 const float P4_FLAT_HI    = 2.20;
 const float P4_CORE       = 0.028;
+const float P4_CORE_FLAT  = 0.50;
 const float K_SHADOW_MC   = 0.10;
 const float K_SCURVE      = 0.85;
 const float K_PIVOT       = 0.45;
@@ -1033,7 +1043,7 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
     float midMask   = 4.0 * L * (1.0 - L);
     float shadowDetailGate = smoothstep(0.10, 0.30, L);
     float mcGain    = (uMicroContrast * midMask + K_SHADOW_MC * win) * edgeGuard * shadowDetailGate;
-    float g         = mix(-P4_CORE, mcGain, w);
+    float g         = mix(-mix(P4_CORE, P4_CORE_FLAT, flatK), mcGain, w);
 
     float fine      = L - lumaFine;
     fine            = fine / (1.0 + abs(fine) / 0.04);
@@ -1174,7 +1184,9 @@ void main() {
 
     float chromaEdge = length(ab - labB.yz);
     float pre = K_CHROMA_PRE * smoothstep(0.04, 0.12, chromaEdge);
-    ab = mix(ab, labB.yz, pre);
+    float cTol   = 0.010 + 0.025 * (1.0 - smoothstep(0.08, 0.50, lab.x));
+    float cNoise = 0.80 * (1.0 - smoothstep(cTol, 3.0 * cTol, chromaEdge));
+    ab = mix(ab, labB.yz, max(pre, cNoise));
     C  = length(ab);
     h  = atan(ab.y, ab.x + 1.0e-7);
 
@@ -1222,7 +1234,7 @@ const vec3  LUMA709     = vec3(0.2126, 0.7152, 0.0722);
 const float MAX_HALF    = 65000.0;
 
 const float C1          = 0.0001;
-const float C2          = 0.0016;
+const float C2          = 0.0030;
 
 const float SSIM_LO     = 0.65;
 const float SSIM_HI     = 0.92;
@@ -1312,12 +1324,20 @@ void main() {
     sad  *= invN;
     csad *= invN;
 
-    float ssim = ((2.0 * muX * muY + C1) * (2.0 * covXY + C2)) /
-                 ((muX * muX + muY * muY + C1) * (varX + varY + C2));
+    if (sad == 0.0 && csad == 0.0 && all(equal(currLin, histLin))) {
+        fragColor = vec4(currLin, 1.0);
+        return;
+    }
+    float dark = 1.0 - smoothstep(0.05, 0.35, muX);
+    float nk   = 1.0 + dark;
+    float c2e  = C2 * mix(1.0, 3.0, dark);
+
+    float ssim = ((2.0 * muX * muY + C1) * (2.0 * covXY + c2e)) /
+                 ((muX * muX + muY * muY + C1) * (varX + varY + c2e));
 
     float ssimW = smoothstep(SSIM_LO, SSIM_HI, ssim);
-    float sadW  = 1.0 - smoothstep(SAD_LO,  SAD_HI,  sad);
-    float chrW  = 1.0 - smoothstep(CSAD_LO, CSAD_HI, csad);
+    float sadW  = 1.0 - smoothstep(SAD_LO * nk,  SAD_HI * nk,  sad);
+    float chrW  = 1.0 - smoothstep(CSAD_LO * nk, CSAD_HI * nk, csad);
     float staticConf = min(ssimW, min(sadW, chrW));
 
     vec3 dMu    = m1 * invN;
@@ -1345,11 +1365,11 @@ void main() {
     float yU = dot(toPerceptual(nU), LUMA709);
     float yD = dot(toPerceptual(nD), LUMA709);
     float localGrad = 0.5 * length(vec2(yR - yL, yD - yU));
-    float flatMotionGate = 1.0 - smoothstep(0.003, 0.025, localGrad);
+    float flatMotionGate = 1.0 - smoothstep(0.006, 0.040, localGrad);
     float darkMotionGate = 1.0 - smoothstep(0.08, 0.24, lxC);
     float motionFineGate = (1.0 - staticConf) * flatMotionGate
-                         * (0.18 + 0.20 * darkMotionGate);
-    outColor = mix(outColor, localMean, clamp(motionFineGate, 0.0, 0.36));
+                         * (0.30 + 0.25 * darkMotionGate);
+    outColor = mix(outColor, localMean, clamp(motionFineGate, 0.0, 0.55));
 
     fragColor = vec4(clamp(outColor, 0.0, MAX_HALF), 1.0);
 }
@@ -2164,18 +2184,19 @@ private class TranscodeSession(
         streamStats = StreamScan.run(context, sourceUri, videoTrack)
     }
 
+    private fun fpsKeyOrNeg(f: MediaFormat): Double {
+        if (!f.containsKey(MediaFormat.KEY_FRAME_RATE)) return -1.0
+        return try {
+            f.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+        } catch (_: ClassCastException) {
+            try { f.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() } catch (_: Exception) { -1.0 }
+        }
+    }
+
     private fun resolveAdaptiveFps() {
-        val declaredFps = if (inputVideoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-            inputVideoFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
-        } else {
-            0
-        }
+        val declaredFps = fpsKeyOrNeg(inputVideoFormat).coerceAtLeast(0.0)
         val measuredFps = streamStats?.srcFps ?: 0.0
-        val sourceFps = if (measuredFps > 0.0 && measuredFps.isFinite()) {
-            measuredFps
-        } else {
-            declaredFps.toDouble()
-        }
+        val sourceFps = if (measuredFps > 0.0 && measuredFps.isFinite()) measuredFps else declaredFps
 
         // Prefer the extractor's median PTS delta when available.
         // Preserve real 50/59.94/60fps sources; never upsample a 30fps source.
@@ -2367,21 +2388,38 @@ private class TranscodeSession(
     private fun finishOutput(): Uri {
         encoder!!.signalEndOfInputStream()
         drainVideoEncoder(true)
-        val inputKeyFrameRate = if (inputVideoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-            inputVideoFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+        val inputKeyFrameRate = fpsKeyOrNeg(inputVideoFormat)
+        val encodedSpanUs = if (
+            encodedVideoFrames > 1L &&
+            firstEncodedPtsUs != Long.MIN_VALUE &&
+            lastEncodedPtsUs > firstEncodedPtsUs
+        ) {
+            lastEncodedPtsUs - firstEncodedPtsUs
         } else {
-            -1
+            0L
         }
-        val encodedDurationUs = if (encodedVideoFrames > 0L) {
-            (lastEncodedPtsUs - firstEncodedPtsUs).coerceAtLeast(0L) + 1_000_000L / outFps
+        val actualEncodedFps = if (encodedSpanUs > 0L) {
+            (encodedVideoFrames - 1L) * 1_000_000.0 / encodedSpanUs.toDouble()
+        } else {
+            0.0
+        }
+        val encodedDurationUs = if (encodedSpanUs > 0L) {
+            encodedSpanUs + encodedSpanUs / (encodedVideoFrames - 1L)
+        } else if (encodedVideoFrames == 1L) {
+            1_000_000L / outFps
         } else {
             0L
         }
         Log.i(
             "SnapHD-fps",
-            "inputKeyFrameRate=$inputKeyFrameRate measuredExtractorFps=${streamStats?.srcFps ?: 0.0} " +
-                "outFps=$outFps encoderLevel=$encodedOutputLevel encodedOutputFrames=$encodedVideoFrames " +
-                "encodedOutputDurationUs=$encodedDurationUs"
+            "preset=${options.colorPreset} inputKeyFrameRate=$inputKeyFrameRate " +
+                "measuredExtractorFps=${streamStats?.srcFps ?: 0.0} " +
+                "stepUs=${streamStats?.stepUs ?: 0.0} gridClean=${streamStats?.gridClean} " +
+                "outFps=$outFps encoder=${encoder?.name} encoderLevel=$encodedOutputLevel " +
+                "emittedFrames=$emittedFrames encodedOutputFrames=$encodedVideoFrames " +
+                "firstEncodedPtsUs=$firstEncodedPtsUs lastEncodedPtsUs=$lastEncodedPtsUs " +
+                "encodedSpanUs=$encodedSpanUs encodedOutputDurationUs=$encodedDurationUs " +
+                "actualEncodedFps=$actualEncodedFps"
         )
         if (!muxerStarted) throw IllegalStateException("No video frames were encoded")
         writeAudioUpTo(Long.MAX_VALUE)
@@ -2513,7 +2551,7 @@ private class TranscodeSession(
         for (mime in mimesToTry) {
             val candidates = allInfos
                 .filter { info -> info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
-                .sortedBy { if (fitsSizeAndRate(it, mime)) 0 else 1 }
+                .filter { fitsSizeAndRate(it, mime) }
 
             for (info in candidates) {
                 for (advanced in listOf(true, false)) {
@@ -3026,7 +3064,7 @@ private class TranscodeSession(
         GLES20.glUniform1i(cgR1Loc, 1)
         GLES20.glUniform1f(cgGain0Loc, 0.09f)
         GLES20.glUniform1f(cgSigma0Loc, 0.14f)
-        GLES20.glUniform1f(cgNoiseLoc, 0.008f)
+        GLES20.glUniform1f(cgNoiseLoc, 0.012f)
         GLES20.glUniform1f(cgMicroLoc, 0.48f)
         GLES20.glUniform1f(cgVibLoc, 0.62f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
@@ -3330,8 +3368,7 @@ private class TranscodeSession(
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
 
-        val textureNs = st.timestamp
-        val frameUs = if (textureNs > 0L) textureNs / 1_000L else decoderPtsUs
+        val frameUs = decoderPtsUs
         if (frameUs <= lastFrameUs) return
         lastFrameUs = frameUs
 
@@ -3342,20 +3379,19 @@ private class TranscodeSession(
         }
 
         val relativeNs = (frameUs - gridOriginUs).coerceAtLeast(0L) * 1_000L
-        val slotDurationNs = NS_PER_SECOND / outFps
-        val targetSlot = (relativeNs + slotDurationNs / 2L - slotDurationNs / 100L) / slotDurationNs
-        while (emittedFrames <= targetSlot) {
-            val gridNs = emittedFrames * NS_PER_SECOND / outFps
-            emitFrame(gridNs, blendWithHold = false)
-            emittedFrames++
-        }
+        emitFrame(relativeNs, blendWithHold = false)
+        emittedFrames++
         reportProgress(frameUs)
     }
 
     private fun emitFrame(gridNs: Long, blendWithHold: Boolean) {
         drawColorPass(blendWithHold)
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        check(EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)) {
+            "eglPresentationTimeANDROID failed: 0x${EGL14.eglGetError().toString(16)}"
+        }
+        check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+            "eglSwapBuffers failed: 0x${EGL14.eglGetError().toString(16)}"
+        }
         drainVideoEncoder(false)
     }
 
