@@ -22,6 +22,7 @@ import android.opengl.GLES30
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -390,6 +391,7 @@ object PhotoOptimizer {
                 }
             }
             val gainMap = extractGainMap(bmp)
+            Log.i("SnapHD-photo", "isP3=$isP3 hasGainMap=${gainMap != null} w=${bmp.width} h=${bmp.height}")
             val finalBmp = ensureArgb8888(bmp)
             return DecodedPhoto(finalBmp, isP3, gainMap)
         } else {
@@ -871,7 +873,7 @@ private class PhotoGlSession(
         setUniform1f(colorConvProg, "uGainMono", 0f)
         setUniform1f(colorConvProg, "uGuideLod", 0f)
         setUniformMatrix3(colorConvProg, "uBaseToLinearSRGB", if (isP3 == 1) floatArrayOf(
-            1.2249401f,-0.2249404f,0f, -0.0420569f,1.0420571f,0f, -0.0196376f,-0.0786361f,1.0982735f
+            1.2249401f,-0.0420569f,-0.0196376f, -0.2249404f,1.0420571f,-0.0786361f, 0f,0f,1.0982735f
         ) else floatArrayOf(1f,0f,0f, 0f,1f,0f, 0f,0f,1f))
         checkGlError("color conversion uniform binding")
         drawQuad(colorConvProg)
