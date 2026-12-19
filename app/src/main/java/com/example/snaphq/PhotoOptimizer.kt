@@ -1489,7 +1489,7 @@ void main(){
  float delta=clamp(dF+dC,max(-.04,-.35*y0),.05);
  float xp=Y(texture(uSrc,uv+vec2(uTexel.x,0)).rgb),xm=Y(texture(uSrc,uv-vec2(uTexel.x,0)).rgb);
  float yp=Y(texture(uSrc,uv+vec2(0,uTexel.y)).rgb),ym=Y(texture(uSrc,uv-vec2(0,uTexel.y)).rgb);
- float yt=clamp(y0+delta,max(-.04,-.35*y0,min(min(xp,xm),min(yp,ym))-.012),max(y0,max(max(xp,xm),max(yp,ym))+.012));
+ float yt=clamp(y0+delta,max(-.04,max(-.35*y0,min(min(xp,xm),min(yp,ym))-.012)),max(y0,max(max(xp,xm),max(yp,ym))+.012));
  vec3 rgb=c0*clamp(yt/max(y0,1e-3),.8,1.25);
  float toe=clamp(1.0-4.0*M(rgb),0.0,1.0);
  rgb*=1.0+uToeA*27.0*toe*toe; rgb/=max(1.0,M(rgb));
