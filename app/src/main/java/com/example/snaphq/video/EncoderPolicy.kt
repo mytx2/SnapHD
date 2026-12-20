@@ -1,6 +1,7 @@
 package com.example.snaphq.video
 
 import android.media.MediaCodecInfo
+import kotlin.math.roundToInt
 
 internal object LevelSelector {
     private data class Limit(val level: Int, val maxFs: Long, val maxMbps: Long)
@@ -27,15 +28,15 @@ internal object LevelSelector {
         Limit(MediaCodecInfo.CodecProfileLevel.AVCLevel62, 139264, 16711680)
     )
 
-    private data class HevcLimit(val level: Int, val maxLumaPs: Long, val maxLumaSr: Long)
+    private data class HevcLimit(val level: Int, val maxLumaPs: Long, val maxLumaSr: Long, val maxBitrateBps: Long = Long.MAX_VALUE)
     private val hevc = listOf(
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel1, 36864, 552960),
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel2, 122880, 3686400),
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel21, 245760, 7372800),
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel3, 552960, 16588800),
-        HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31, 983040, 33177600),
-        HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4, 2228224, 66846720),
-        HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, 2228224, 133693440),
+        HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31, 983040, 33177600, 10_000_000L),
+        HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4, 2228224, 66846720, 12_000_000L),
+        HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, 2228224, 133693440, 20_000_000L),
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, 8912896, 267386880),
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51, 8912896, 534773760),
         HevcLimit(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52, 8912896, 1069547520),
@@ -58,18 +59,22 @@ internal object LevelSelector {
         }?.level
     }
 
-    fun selectHevcMainTierLevel(width: Int, height: Int, fps: Int, advertisedLevels: Set<Int>?): Int? {
+    fun selectHevcMainTierLevel(width: Int, height: Int, fps: Int, advertisedLevels: Set<Int>?, bitrateBps: Long = 0L): Int? {
         if (width <= 0 || height <= 0 || fps <= 0) return null
         val area = width.toLong() * height.toLong()
         val sr = area * fps.toLong()
         return hevc.firstOrNull { limit ->
             (advertisedLevels == null || limit.level in advertisedLevels) &&
                 area <= limit.maxLumaPs && sr <= limit.maxLumaSr &&
+                (bitrateBps <= 0L || bitrateBps <= limit.maxBitrateBps) &&
                 width.toLong() * width <= 8L * limit.maxLumaPs &&
                 height.toLong() * height <= 8L * limit.maxLumaPs
         }?.level
     }
 }
+
+internal fun floorTo8(value: Int): Int = (value / 8 * 8).coerceAtLeast(16)
+internal fun nominalSourceFps(sourceFps: Double): Int = if (sourceFps.isFinite() && sourceFps > 0.0) sourceFps.roundToInt().coerceIn(1, 60) else 30
 
 internal object EncoderPolicy {
     fun allowFrameDropSupported(sdkInt: Int): Boolean = sdkInt >= 31

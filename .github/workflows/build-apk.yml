@@ -2,7 +2,7 @@ name: Build SnapHD APK
 
 on:
   push:
-    branches: [ main, master, feat/phase1-photo-hdr ]
+    branches: [ main, master, feat/phase1-photo-hdr, feat/stage2-g0-b0-b5 ]
   workflow_dispatch:
 
 permissions:

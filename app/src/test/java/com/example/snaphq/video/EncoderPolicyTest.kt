@@ -26,6 +26,11 @@ class EncoderPolicyTest {
         assertNull(LevelSelector.selectHevcMainTierLevel(1920, 1080, 30, emptySet()))
     }
 
+    @Test fun hevcMainTierBitrateCapPromotes720p60At15MbpsToLevel41() {
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41,
+            LevelSelector.selectHevcMainTierLevel(720, 1280, 60, null, 15_000_000L))
+    }
+
     @Test fun exactAvcAdvertisedMatchAndNoFit() {
         val selected = LevelSelector.selectAvcLevel(1920, 1080, 30, setOf(MediaCodecInfo.CodecProfileLevel.AVCLevel4, MediaCodecInfo.CodecProfileLevel.AVCLevel42))
         assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, selected)

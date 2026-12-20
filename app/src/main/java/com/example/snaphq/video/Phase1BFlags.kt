@@ -9,11 +9,20 @@ public data class Phase1BFlags(
     val toneMode: Int = 0,
     val toneLiftLambda: Float = 0.25f,
     val threshSpace: Int = 0,
-    val maxBFrames: Int = 0
+    val maxBFrames: Int = 0,
+    val transferContractV2: Boolean = false,
+    val transportPolicyV2: Boolean = false,
+    val disableWienerMeanBlur: Boolean = false
 ) {
+    companion object {
+        val LEGACY = Phase1BFlags()
+        val DIAG_TONE1 = Phase1BFlags(toneMode = 1, toneLiftLambda = 0.25f)
+        val PILOT_V1 = Phase1BFlags(toneMode = 1, toneLiftLambda = 0.25f, transferContractV2 = true, transportPolicyV2 = true, disableWienerMeanBlur = true)
+    }
+
     fun toJson(): String {
         val lambda = toneLiftLambda.coerceIn(0f, 1f)
-        return """{"wiener7Tap":$wiener7Tap,"motionBlur":$motionBlur,"chromaSmooth":$chromaSmooth,"eoCurvature":$eoCurvature,"r1Gain":$r1Gain,"toneMode":$toneMode,"toneLiftLambda":$lambda,"threshSpace":$threshSpace,"maxBFrames":$maxBFrames}"""
+        return """{"wiener7Tap":$wiener7Tap,"motionBlur":$motionBlur,"chromaSmooth":$chromaSmooth,"eoCurvature":$eoCurvature,"r1Gain":$r1Gain,"toneMode":$toneMode,"toneLiftLambda":$lambda,"threshSpace":$threshSpace,"maxBFrames":$maxBFrames,"transferContractV2":$transferContractV2,"transportPolicyV2":$transportPolicyV2,"disableWienerMeanBlur":$disableWienerMeanBlur}"""
     }
 }
 

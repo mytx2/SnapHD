@@ -668,6 +668,7 @@ uniform sampler2D uSrcTex;
 uniform sampler2D uOrigTex;
 uniform ivec2 uAxis;
 uniform int uUseLimit;
+uniform int uDisableMeanBlur;
 out vec4 fragColor;
 
 const float W_C0 =  0.8988885;
@@ -711,7 +712,9 @@ void main() {
                     + abs(dot(cp3, vec3(0.2126, 0.7152, 0.0722)) - ym)) * (1.0 / 7.0);
     float lvNoise = 0.003 + 0.004 * sqrt(clamp(ym, 0.0, 1.0));
     float flatW   = 1.0 - smoothstep(lvNoise, 0.028, localVar);
-    filtered = mix(filtered, localMean, 0.45 * flatW);
+    if (uDisableMeanBlur == 0) {
+        filtered = mix(filtered, localMean, 0.45 * flatW);
+    }
 
     if (uUseLimit > 0) {
         ivec2 maxOrig = textureSize(uOrigTex, 0) - 1;
@@ -2028,6 +2031,21 @@ private class TranscodeSession(
     private var videoStartUs = 0L
     private var durationUs = 0L
     private var hdrType = 0
+    private var sourceTransfer: Int? = null
+    private var sourceStandard: Int? = null
+    private var sourceRange: Int? = null
+    private var decoderTransferState = TransferState.TRANSFER_UNRESOLVED
+    private var configuredEncoderMime = "unknown"
+    private var configuredEncoderProfile = "unspecified"
+    private var configuredEncoderTier = "unspecified"
+    private var configuredEncoderLevel = "unspecified"
+    private var configuredBitrateMode = "unspecified"
+    private var configuredBitrate = 0
+    private var lastSourcePtsUs = Long.MIN_VALUE
+    private var ptsDeltaCount = 0L
+    private var ptsDeltaSumUs = 0L
+    private var ptsDeltaMinUs = Long.MAX_VALUE
+    private var ptsDeltaMaxUs = Long.MIN_VALUE
     private var lastReportedPercent = -2
 
     private var streamStats: StreamStats? = null
@@ -2133,6 +2151,7 @@ private class TranscodeSession(
     private var wOrigLoc = 0
     private var wAxisLoc = 0
     private var wLimitLoc = 0
+    private var wMeanBlurLoc = -1
 
     private var redPosLoc = 0
     private var redTexLoc = 0
@@ -2246,6 +2265,10 @@ private class TranscodeSession(
         val format = extractor.getTrackFormat(videoTrack)
         inputVideoFormat = format
 
+        sourceTransfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else null
+        sourceStandard = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else null
+        sourceRange = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) format.getInteger(MediaFormat.KEY_COLOR_RANGE) else null
+        Log.i(TAG, "source_color transfer=$sourceTransfer standard=$sourceStandard range=$sourceRange path=inline_v8")
         val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
             format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
         } else {
@@ -2273,14 +2296,14 @@ private class TranscodeSession(
 
         if (displayWidth > displayHeight) {
             val scale = minOf(1f, maxLong / displayWidth.toFloat(), maxShort / displayHeight.toFloat())
-            outWidth = roundTo8((displayWidth * scale).roundToInt())
-            outHeight = roundTo8((displayHeight * scale).roundToInt())
+            outWidth = if (options.phase1b.transportPolicyV2) floorTo8((displayWidth * scale).roundToInt()) else roundTo8((displayWidth * scale).roundToInt())
+            outHeight = if (options.phase1b.transportPolicyV2) floorTo8((displayHeight * scale).roundToInt()) else roundTo8((displayHeight * scale).roundToInt())
         } else if (displayHeight > displayWidth) {
             val scale = minOf(1f, maxShort / displayWidth.toFloat(), maxLong / displayHeight.toFloat())
-            outWidth = roundTo8((displayWidth * scale).roundToInt())
-            outHeight = roundTo8((displayHeight * scale).roundToInt())
+            outWidth = if (options.phase1b.transportPolicyV2) floorTo8((displayWidth * scale).roundToInt()) else roundTo8((displayWidth * scale).roundToInt())
+            outHeight = if (options.phase1b.transportPolicyV2) floorTo8((displayHeight * scale).roundToInt()) else roundTo8((displayHeight * scale).roundToInt())
         } else {
-            val side = roundTo8(minOf(displayWidth, maxShort.toInt()))
+            val side = if (options.phase1b.transportPolicyV2) floorTo8(minOf(displayWidth, maxShort.toInt())) else roundTo8(minOf(displayWidth, maxShort.toInt()))
             outWidth = side
             outHeight = side
         }
@@ -2314,12 +2337,21 @@ private class TranscodeSession(
         val measuredFps = streamStats?.srcFps ?: 0.0
         val sourceFps = if (measuredFps > 0.0 && measuredFps.isFinite()) measuredFps else declaredFps
 
-        // Prefer the extractor's median PTS delta when available.
-        // Preserve real 50/59.94/60fps sources; never upsample a 30fps source.
-        outFps = if (sourceFps >= 50.0) 60 else 30
         frameGrid2to1 = null
         useDropBlend = false
-        bitRate = if (outFps == 60) 9_500_000 else 7_500_000
+        if (options.phase1b.transportPolicyV2) {
+            outFps = nominalSourceFps(sourceFps)
+            val is720p = maxOf(outWidth, outHeight) <= 1280 && minOf(outWidth, outHeight) <= 720
+            bitRate = when {
+                is720p && outFps <= 30 -> 9_500_000
+                is720p -> 15_000_000
+                outFps <= 30 -> 15_000_000
+                else -> 18_000_000
+            }
+        } else {
+            outFps = if (sourceFps >= 50.0) 60 else 30
+            bitRate = if (outFps == 60) 9_500_000 else 7_500_000
+        }
     }
 
     private fun runTemporalProbe(): TemporalProbe.Result {
@@ -2483,11 +2515,15 @@ private class TranscodeSession(
         videoTrackIndex = mux.addTrack(videoOutputFormat)
         val audio = audioSource
         if (audio != null) audioTrackIndex = mux.addTrack(audio.format)
-        encodedOutputLevel = if (videoOutputFormat.containsKey(MediaFormat.KEY_LEVEL)) {
-            videoOutputFormat.getInteger(MediaFormat.KEY_LEVEL).toString()
-        } else {
-            "unspecified"
-        }
+        encodedOutputLevel = if (videoOutputFormat.containsKey(MediaFormat.KEY_LEVEL)) videoOutputFormat.getInteger(MediaFormat.KEY_LEVEL).toString() else configuredEncoderLevel
+        val actualMime = videoOutputFormat.getString(MediaFormat.KEY_MIME) ?: configuredEncoderMime
+        val actualProfile = if (videoOutputFormat.containsKey(MediaFormat.KEY_PROFILE)) videoOutputFormat.getInteger(MediaFormat.KEY_PROFILE).toString() else configuredEncoderProfile
+        val actualBitrate = if (videoOutputFormat.containsKey(MediaFormat.KEY_BIT_RATE)) videoOutputFormat.getInteger(MediaFormat.KEY_BIT_RATE) else configuredBitrate
+        val actualFps = if (videoOutputFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) videoOutputFormat.getInteger(MediaFormat.KEY_FRAME_RATE) else outFps
+        val actualWidth = if (videoOutputFormat.containsKey(MediaFormat.KEY_WIDTH)) videoOutputFormat.getInteger(MediaFormat.KEY_WIDTH) else outWidth
+        val actualHeight = if (videoOutputFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoOutputFormat.getInteger(MediaFormat.KEY_HEIGHT) else outHeight
+        val actualBitrateMode = if (videoOutputFormat.containsKey(MediaFormat.KEY_BITRATE_MODE)) videoOutputFormat.getInteger(MediaFormat.KEY_BITRATE_MODE).toString() else configuredBitrateMode
+        Log.i(TAG, "encoder_actual mime=$actualMime profile=$actualProfile tier=$configuredEncoderTier level=$encodedOutputLevel bitrateMode=$actualBitrateMode bitrate=$actualBitrate fps=$actualFps size=${actualWidth}x$actualHeight codec=${encoder?.name}")
         mux.start()
         muxerStarted = true
     }
@@ -2529,6 +2565,7 @@ private class TranscodeSession(
         } else {
             0L
         }
+        Log.i(TAG, "pts_delta_stats count=$ptsDeltaCount minUs=${if (ptsDeltaCount > 0) ptsDeltaMinUs else 0L} maxUs=${if (ptsDeltaCount > 0) ptsDeltaMaxUs else 0L} meanUs=${if (ptsDeltaCount > 0) ptsDeltaSumUs.toDouble() / ptsDeltaCount else 0.0}")
         Log.i(
             "SnapHD-fps",
             "preset=${options.colorPreset} inputKeyFrameRate=$inputKeyFrameRate " +
@@ -2585,8 +2622,32 @@ private class TranscodeSession(
         fun hasProfile(profile: Int): Boolean =
             caps?.profileLevels?.any { it.profile == profile } ?: true
 
-        val requestedBps = caps?.videoCapabilities?.bitrateRange
-            ?.let { bitRate.coerceIn(it.lower, it.upper) } ?: bitRate
+        val advertisedHevcLevels = caps?.profileLevels?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain }?.map { it.level }?.toSet()
+        val selectedHevcLevel = if (isHevc && advanced) {
+            LevelSelector.selectHevcMainTierLevel(outWidth, outHeight, outFps, advertisedHevcLevels,
+                if (options.phase1b.transportPolicyV2) bitRate.toLong() else 0L)
+        } else null
+        if (options.phase1b.transportPolicyV2 && isHevc && advanced && selectedHevcLevel == null) {
+            throw IllegalStateException("No advertised HEVC Main Tier level conforms to ${outWidth}x${outHeight}@${outFps}/${bitRate}bps")
+        }
+        val levelBitrateCap = when (selectedHevcLevel) {
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31 -> 10_000_000
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4 -> 12_000_000
+            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41 -> 20_000_000
+            else -> Int.MAX_VALUE
+        }
+        val bitrateRange = caps?.videoCapabilities?.bitrateRange
+        val requestedBps = if (bitrateRange == null) {
+            if (options.phase1b.transportPolicyV2 && isHevc) minOf(bitRate, levelBitrateCap) else bitRate
+        } else {
+            val upper = minOf(bitrateRange.upper, if (options.phase1b.transportPolicyV2 && isHevc) levelBitrateCap else Int.MAX_VALUE)
+            if (options.phase1b.transportPolicyV2 && upper < bitrateRange.lower) throw IllegalStateException("Codec bitrate range exceeds HEVC Main Tier level cap")
+            bitRate.coerceIn(bitrateRange.lower, upper)
+        }
+        configuredEncoderMime = mime
+        configuredBitrate = requestedBps
+        configuredBitrateMode = if (advanced) "VBR" else "unspecified"
+        configuredEncoderTier = if (isHevc && advanced) "Main" else "n/a"
 
         val f = MediaFormat.createVideoFormat(mime, outWidth, outHeight)
         f.setInteger(
@@ -2612,11 +2673,12 @@ private class TranscodeSession(
             )
             if (isHevc) {
                 val profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                val advertisedLevels = caps?.profileLevels?.filter { it.profile == profile }?.map { it.level }?.toSet()
-                val level = LevelSelector.selectHevcMainTierLevel(outWidth, outHeight, outFps, advertisedLevels)
+                val level = selectedHevcLevel
                 if (hasProfile(profile)) {
                     f.setInteger(MediaFormat.KEY_PROFILE, profile)
                     if (level != null) f.setInteger(MediaFormat.KEY_LEVEL, level)
+                    configuredEncoderProfile = "HEVC Main"
+                    configuredEncoderLevel = level?.toString() ?: "unspecified"
                 }
             } else {
                 val profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
@@ -2625,6 +2687,8 @@ private class TranscodeSession(
                 if (hasProfile(profile)) {
                     f.setInteger(MediaFormat.KEY_PROFILE, profile)
                     if (level != null) f.setInteger(MediaFormat.KEY_LEVEL, level)
+                    configuredEncoderProfile = "AVC High"
+                    configuredEncoderLevel = level?.toString() ?: "unspecified"
                 }
             }
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
@@ -2706,7 +2770,8 @@ private class TranscodeSession(
             }
         }
 
-        val mimesToTry = listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
+        val mimesToTry = if (options.phase1b.transportPolicyV2) listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+            else listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
         val allInfos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
             .filter { isHardwareEncoderInfo(it) }
             .sortedBy { if (isQualcommCodec(it.name)) 0 else 1 }
@@ -2798,6 +2863,7 @@ private class TranscodeSession(
         if (!EGL14.eglMakeCurrent(display, dummy, dummy, ctx)) {
             throw RuntimeException("eglMakeCurrent (pbuffer) failed")
         }
+        Log.i(TAG, "GL_RENDERER=${GLES20.glGetString(GLES20.GL_RENDERER)} path=inline_v8")
     }
 
     private fun attachEncoderEglSurface() {
@@ -2864,6 +2930,7 @@ private class TranscodeSession(
         wOrigLoc = GLES20.glGetUniformLocation(wienerProgram, "uOrigTex")
         wAxisLoc = GLES20.glGetUniformLocation(wienerProgram, "uAxis")
         wLimitLoc = GLES20.glGetUniformLocation(wienerProgram, "uUseLimit")
+        wMeanBlurLoc = GLES20.glGetUniformLocation(wienerProgram, "uDisableMeanBlur")
 
         pyrReduceProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, PYR_REDUCE_SHADER)
         redPosLoc = GLES20.glGetAttribLocation(pyrReduceProgram, "aPosition")
@@ -3042,6 +3109,7 @@ private class TranscodeSession(
         GLES20.glUniform1i(wOrigLoc, 1)
         GLES30.glUniform2i(wAxisLoc, ax, ay)
         GLES30.glUniform1i(wLimitLoc, if (useLimit) 1 else 0)
+        GLES30.glUniform1i(wMeanBlurLoc, if (options.phase1b.disableWienerMeanBlur) 1 else 0)
         drawQuad(wPosLoc, wTexLoc)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
@@ -3416,7 +3484,20 @@ private class TranscodeSession(
                 hasPrevFrame = false
                 pingIdx = 0
                 val outFmt = dec.outputFormat
-                if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                if (options.phase1b.transferContractV2) {
+                    val hasTransfer = outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)
+                    val outTransfer = if (hasTransfer) outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else null
+                    decoderTransferState = resolveTransferState(hasTransfer, outTransfer,
+                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaFormat.COLOR_TRANSFER_ST2084, MediaFormat.COLOR_TRANSFER_HLG)
+                    hdrType = when (decoderTransferState) {
+                        TransferState.SDR_CONFIRMED -> 0
+                        TransferState.HDR_CONFIRMED -> if (outTransfer == MediaFormat.COLOR_TRANSFER_ST2084) 1 else if (outTransfer == MediaFormat.COLOR_TRANSFER_HLG) 2 else -1
+                        TransferState.TRANSFER_UNRESOLVED -> -1
+                    }
+                    Log.i(TAG, "decoder_color sourceTransfer=$sourceTransfer sourceStandard=$sourceStandard sourceRange=$sourceRange outTransfer=${outTransfer ?: "missing"} " +
+                        "outStandard=${if (outFmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) outFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) else "missing"} " +
+                        "outRange=${if (outFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) else "missing"} resolved=$decoderTransferState")
+                } else if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                     val outTransfer = outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
                     hdrType = when (outTransfer) {
                         MediaFormat.COLOR_TRANSFER_ST2084 -> 1
@@ -3427,6 +3508,9 @@ private class TranscodeSession(
             } else if (outIdx >= 0) {
                 idleLoops = 0
                 val validFrame = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                if (validFrame && options.phase1b.transferContractV2 && decoderTransferState == TransferState.TRANSFER_UNRESOLVED) {
+                    throw IllegalStateException("Decoder output transfer is unresolved; refusing an assumed SDR/HDR conversion")
+                }
                 val framePtsUs = resolveFramePtsUs(info.presentationTimeUs, 0L)
                 val grid = frameGrid2to1
                 if (validFrame && grid != null) {
@@ -3532,6 +3616,15 @@ private class TranscodeSession(
 
     private fun emitFrame(gridNs: Long, blendWithHold: Boolean, sourcePtsUs: Long) {
         val rotation = if (::inputVideoFormat.isInitialized && inputVideoFormat.containsKey(MediaFormat.KEY_ROTATION)) inputVideoFormat.getInteger(MediaFormat.KEY_ROTATION) else 0
+        if (lastSourcePtsUs != Long.MIN_VALUE) {
+            val deltaUs = sourcePtsUs - lastSourcePtsUs
+            ptsDeltaCount++
+            ptsDeltaSumUs += deltaUs
+            ptsDeltaMinUs = minOf(ptsDeltaMinUs, deltaUs)
+            ptsDeltaMaxUs = maxOf(ptsDeltaMaxUs, deltaUs)
+            Log.v("SnapHD-pts", "ptsUs=$sourcePtsUs deltaUs=$deltaUs")
+        }
+        lastSourcePtsUs = sourcePtsUs
         val temporalStep = temporalState.step(sourcePtsUs, "$codedWidth:$codedHeight:$outWidth:$outHeight:$rotation:$hdrType")
         drawColorPass(blendWithHold, temporalStep)
         check(EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)) {
