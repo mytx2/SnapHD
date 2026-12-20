@@ -3236,6 +3236,23 @@ private class TranscodeSession(
             }
         }
 
+        val bfPasses = if (options.phase1b.broadContrast) listOf(
+            AliasPass("bf_init", listOf(if (useWiener) "G0W" else "G0"), "bfSrc"),
+            AliasPass("bf_ph1", listOf("bfSrc"), "bfTmp"),
+            AliasPass("bf_pv1", listOf("bfTmp"), "bfAB"),
+            AliasPass("bf_ah1", listOf("bfAB"), "bfTmp"),
+            AliasPass("bf_av1", listOf("bfTmp"), "bfM1"),
+            AliasPass("bf_ph2", listOf("bfSrc"), "bfTmp"),
+            AliasPass("bf_pv2", listOf("bfTmp"), "bfAB"),
+            AliasPass("bf_ah2", listOf("bfAB"), "bfTmp"),
+            AliasPass("bf_av2", listOf("bfTmp"), "bfM2"),
+            AliasPass("bf_ph3", listOf("bfSrc"), "bfTmp"),
+            AliasPass("bf_pv3", listOf("bfTmp"), "bfAB"),
+            AliasPass("bf_ah3", listOf("bfAB"), "bfTmp"),
+            AliasPass("bf_av3", listOf("bfTmp"), "bfM3"),
+            AliasPass("bf_combine", listOf("bfM1", "bfM2", "bfM3"), "bfEff")
+        ) else emptyList()
+
         val passes = if (useWiener) {
             listOf(
                 AliasPass("cvt", emptyList(), "G0"),
@@ -3251,35 +3268,8 @@ private class TranscodeSession(
                 AliasPass("L1", listOf("G1", "G2"), "L1"),
                 AliasPass("L0", listOf("G0W", "G1"), "L0"),
                 AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
-                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
-                AliasPass("bf_init", listOf("G0W"), "bfSrc"),
-                AliasPass("bf_ph1", listOf("bfSrc"), "bfTmp"),
-                AliasPass("bf_pv1", listOf("bfTmp"), "bfAB"),
-                AliasPass("bf_ah1", listOf("bfAB"), "bfTmp"),
-                AliasPass("bf_av1", listOf("bfTmp"), "bfM1"),
-                AliasPass("bf_ph2", listOf("bfSrc"), "bfTmp"),
-                AliasPass("bf_pv2", listOf("bfTmp"), "bfAB"),
-                AliasPass("bf_ah2", listOf("bfAB"), "bfTmp"),
-                AliasPass("bf_av2", listOf("bfTmp"), "bfM2"),
-                AliasPass("bf_ph3", listOf("bfSrc"), "bfTmp"),
-                AliasPass("bf_pv3", listOf("bfTmp"), "bfAB"),
-                AliasPass("bf_ah3", listOf("bfAB"), "bfTmp"),
-                AliasPass("bf_av3", listOf("bfTmp"), "bfM3"),
-                AliasPass("bf_combine", listOf("bfM1", "bfM2", "bfM3"), "bfEff"),
-                AliasPass("bf_init", listOf("G0"), "bfSrc"),
-                AliasPass("bf_ph1", listOf("bfSrc"), "bfTmp"),
-                AliasPass("bf_pv1", listOf("bfTmp"), "bfAB"),
-                AliasPass("bf_ah1", listOf("bfAB"), "bfTmp"),
-                AliasPass("bf_av1", listOf("bfTmp"), "bfM1"),
-                AliasPass("bf_ph2", listOf("bfSrc"), "bfTmp"),
-                AliasPass("bf_pv2", listOf("bfTmp"), "bfAB"),
-                AliasPass("bf_ah2", listOf("bfAB"), "bfTmp"),
-                AliasPass("bf_av2", listOf("bfTmp"), "bfM2"),
-                AliasPass("bf_ph3", listOf("bfSrc"), "bfTmp"),
-                AliasPass("bf_pv3", listOf("bfTmp"), "bfAB"),
-                AliasPass("bf_ah3", listOf("bfAB"), "bfTmp"),
-                AliasPass("bf_av3", listOf("bfTmp"), "bfM3"),
-                AliasPass("bf_combine", listOf("bfM1", "bfM2", "bfM3"), "bfEff"),
+                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1")
+            ) + bfPasses + listOf(
                 AliasPass("R0", listOf("L0", "R1"), "work"),
                 AliasPass("post0", listOf("work", "ping0"), "ping1")
             )
@@ -3296,7 +3286,8 @@ private class TranscodeSession(
                 AliasPass("L1", listOf("G1", "G2"), "L1"),
                 AliasPass("L0", listOf("G0", "G1"), "L0"),
                 AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
-                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
+                AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1")
+            ) + bfPasses + listOf(
                 AliasPass("R0", listOf("L0", "R1"), "work"),
                 AliasPass("post0", listOf("work", "ping0"), "ping1")
             )
