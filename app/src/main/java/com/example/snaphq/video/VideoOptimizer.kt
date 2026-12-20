@@ -2983,10 +2983,13 @@ private class TranscodeSession(
     private val onProgress: (Int) -> Unit
 ) {
     private val profile: VideoSceneProfile? get() = options.sceneProfile
-    private val resolvedSigmaN: Float get() = ColorModelMath.resolveSigmaN(
-        profileSigmaN = profile?.sigmaN,
-        isValid = profile != null && profile.okFrames > 0
-    )
+    private val resolvedSigmaN: Float get() {
+        val activeProfile = options.sceneProfile
+        return ColorModelMath.resolveSigmaN(
+            profileSigmaN = activeProfile?.sigmaN,
+            isValid = activeProfile != null && activeProfile.okFrames > 0
+        )
+    }
 
     private companion object {
         const val TAG = "SnapHD-v8"
@@ -3495,7 +3498,7 @@ private class TranscodeSession(
                 var inputDone = false
                 var foundFrame = false
                 var attempts = 0
-                while (!foundFrame && attempts < 40) {
+                while (!foundFrame && attempts < 120) {
                     attempts++
                     if (!inputDone) {
                         val inIdx = dec.dequeueInputBuffer(2_000L)
@@ -3516,7 +3519,8 @@ private class TranscodeSession(
                     when {
                         outIdx >= 0 -> {
                             val render = info.size > 0 &&
-                                (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                                (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                                info.presentationTimeUs >= targetUs
                             if (render) {
                                 dec.releaseOutputBuffer(outIdx, true)
                                 if (!frameSignal.tryAcquire(2L, TimeUnit.SECONDS)) {
@@ -3550,7 +3554,7 @@ private class TranscodeSession(
                     }
                 }
             }
-            if (frames.size < 3) return null
+            if (frames.size < targetCount) return null
             return VideoProfileAnalyzer.analyze(
                 frames = frames,
                 profW = profW,

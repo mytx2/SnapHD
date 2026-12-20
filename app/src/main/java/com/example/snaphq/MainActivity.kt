@@ -1,5 +1,6 @@
 package com.example.snaphq
 
+import android.util.Log
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
