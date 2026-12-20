@@ -2832,7 +2832,7 @@ private class TranscodeSession(
         bTexCoordLoc = GLES20.glGetAttribLocation(blitProgram, "aTextureCoord")
         bTexLoc = GLES20.glGetUniformLocation(blitProgram, "sTex")
 
-        val useWiener = options.colorPreset == ColorPreset.SNAPHD_VIVID
+        val useWiener = options.colorPreset == ColorPreset.SNAPHD_VIVID && options.phase1b.wiener7Tap
 
         val dims = HashMap<String, IntArray>().apply {
             put("G0", intArrayOf(outWidth, outHeight))
@@ -3040,17 +3040,21 @@ private class TranscodeSession(
             return
         }
 
-        runWienerPass(srcName = "G0", origName = "G0", dstName = "WTmp", ax = 1, ay = 0, useLimit = false)
-        runWienerPass(srcName = "WTmp", origName = "G0", dstName = "G0W", ax = 0, ay = 1, useLimit = true)
+        val useWiener = options.colorPreset == ColorPreset.SNAPHD_VIVID && options.phase1b.wiener7Tap
+        val pyramidSource = if (useWiener) {
+            runWienerPass(srcName = "G0", origName = "G0", dstName = "WTmp", ax = 1, ay = 0, useLimit = false)
+            runWienerPass(srcName = "WTmp", origName = "G0", dstName = "G0W", ax = 0, ay = 1, useLimit = true)
+            "G0W"
+        } else "G0"
 
-        runReducePass("G0W", "G1Tmp", 1, 0)
+        runReducePass(pyramidSource, "G1Tmp", 1, 0)
         runReducePass("G1Tmp", "G1", 0, 1)
         runReducePass("G1", "G2Tmp", 1, 0)
         runReducePass("G2Tmp", "G2", 0, 1)
         runReducePass("G2", "G3Tmp", 1, 0)
         runReducePass("G3Tmp", "G3", 0, 1)
 
-        runLaplacianPass("G0W", "G1", "L0")
+        runLaplacianPass(pyramidSource, "G1", "L0")
         runLaplacianPass("G1", "G2", "L1")
         runLaplacianPass("G2", "G3", "L2")
 
@@ -3069,6 +3073,8 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G1"))
         GLES20.glUniform1i(recG1Loc, 3)
         GLES20.glUniform1f(recGainLoc, 0.26f)
+        GLES20.glUniform1i(recEoEnabledLoc, if (options.phase1b.eoCurvature) 1 else 0)
+        GLES20.glUniform1i(recThreshSpaceLoc, options.phase1b.threshSpace)
         GLES20.glUniform1f(recSigmaLoc, 0.12f)
         GLES20.glUniform1f(recSaoLamLoc, 0.0f)
         GLES20.glUniform1f(recSaoTauLoc, 0.035f)
@@ -3103,8 +3109,6 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgMicroLoc, 0.48f)
         GLES20.glUniform1f(cgVibLoc, 0.62f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
-        GLES20.glUniform1i(recEoEnabledLoc, if (options.phase1b.eoCurvature) 1 else 0)
-        GLES20.glUniform1i(recThreshSpaceLoc, options.phase1b.threshSpace)
         GLES20.glUniform1i(cgChromaSmoothEnabledLoc, if (options.phase1b.chromaSmooth) 1 else 0)
         GLES20.glUniform1i(cgToneModeLoc, options.phase1b.toneMode)
         GLES20.glUniform1f(cgToneLiftLambdaLoc, options.phase1b.toneLiftLambda.coerceIn(0f, 1f))
@@ -3119,9 +3123,11 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(prevPingName))
         GLES20.glUniform1i(tsHistLoc, 1)
-        GLES20.glUniform1f(tsMinAlphaLoc, 0.14f)
+        GLES20.glUniform1f(tsMinAlphaLoc, temporalStep.alpha)
         GLES20.glUniform1f(tsGammaLoc, 1.20f)
-        GLES20.glUniform1f(tsValidLoc, if (hasPrevFrame) 1f else 0f)
+        GLES20.glUniform1i(tsMotionBlurEnabledLoc, if (options.phase1b.motionBlur) 1 else 0)
+        GLES20.glUniform1i(tsThreshSpaceLoc, options.phase1b.threshSpace)
+        GLES20.glUniform1f(tsValidLoc, if (temporalStep.valid && hasPrevFrame) 1f else 0f)
         drawQuad(tsPosLoc, tsTexLoc)
 
         for (u in 3 downTo 0) {
@@ -3392,6 +3398,7 @@ private class TranscodeSession(
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
 
+        val textureNs = st.timestamp
         val textureNs = st.timestamp
         val frameUs = resolveFramePtsUs(decoderPtsUs, textureNs)
         if (frameUs <= lastFrameUs) return
