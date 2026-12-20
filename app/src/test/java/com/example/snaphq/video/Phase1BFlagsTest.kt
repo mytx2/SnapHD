@@ -12,6 +12,8 @@ class Phase1BFlagsTest {
         assertEquals(0, f.threshSpace); assertEquals(0, f.maxBFrames)
         assertFalse(f.transferContractV2); assertFalse(f.transportPolicyV2); assertFalse(f.disableWienerMeanBlur)
         assertFalse(f.broadContrast); assertEquals(1.0f, f.broadStrength, 0f)
+        assertFalse(f.statsControllerV2); assertFalse(f.preGradeTemporal)
+        assertFalse(f.textureConfidenceV2); assertFalse(f.finalAcutance)
     }
     @Test fun jsonIncludesNewFlagsAndPresetsAreExact() {
         val json = Phase1BFlags.PILOT_V1.toJson()
@@ -32,5 +34,17 @@ class Phase1BFlagsTest {
         assertEquals(1, Phase1BFlags.PILOT_V2.appearanceMode)
         assertEquals(2, Phase1BFlags.PILOT_V2.toneMode)
         assertEquals(1.0f, Phase1BFlags.PILOT_V2.toneStrength, 0f)
+        assertFalse(Phase1BFlags.PILOT_V2.statsControllerV2)
+        assertFalse(Phase1BFlags.PILOT_V2.preGradeTemporal)
+        assertFalse(Phase1BFlags.PILOT_V2.textureConfidenceV2)
+        assertFalse(Phase1BFlags.PILOT_V2.finalAcutance)
+        assertTrue(Phase1BFlags.PILOT_V3.statsControllerV2)
+        assertTrue(Phase1BFlags.PILOT_V3.preGradeTemporal)
+        assertTrue(Phase1BFlags.PILOT_V3.textureConfidenceV2)
+        assertTrue(Phase1BFlags.PILOT_V3.finalAcutance)
+        assertTrue(Phase1BFlags.PILOT_V3.broadContrast)
+        assertEquals(1.0f, Phase1BFlags.PILOT_V3.broadStrength, 0f)
+        assertEquals(2, Phase1BFlags.PILOT_V3.toneMode)
+        assertEquals(1, Phase1BFlags.PILOT_V3.appearanceMode)
     }
 }
