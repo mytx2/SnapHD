@@ -187,8 +187,15 @@ class MainActivity : ComponentActivity() {
             return
         }
         val preset = currentPreset()
-        android.util.Log.i("SnapHD", "Start kind=${if (uris.all(::isImageUri)) "image" else "video"} preset=$preset useV4=${isV4ModeEnabled()}")
-        val useV4 = isV4ModeEnabled() && preset == ColorPreset.SNAPHD_VIVID
+        val imageCount = uris.count(::isImageUri)
+        val batchKind = when (imageCount) {
+            uris.size -> "image"
+            0 -> "video"
+            else -> "mixed"
+        }
+        val effectiveUseV4 = preset == ColorPreset.SNAPHD_VIVID && v4Toggle.isChecked
+        android.util.Log.i("SnapHD", "Start kind=$batchKind preset=$preset useV4=$effectiveUseV4")
+        val useV4 = effectiveUseV4
         val videoFlags = if (useV4) Phase1BFlags.PILOT_V4 else Phase1BFlags.LEGACY
         val videoOptions = OptimizeOptions(
             colorPreset = preset,
