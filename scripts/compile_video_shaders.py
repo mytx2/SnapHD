@@ -17,8 +17,8 @@ failed = False
 
 for name in NAMES:
     pattern = (
-        r"private\\s+val\\s+" + re.escape(name)
-        + r"\\s*=\\s*\"\"\"(.*?)\"\"\\.trimIndent\\(\\)"
+        r"private\s+val\s+" + re.escape(name)
+        + r'\s*=\s*"""(.*?)""".trimIndent\(\)'
     )
     match = re.search(pattern, source, re.DOTALL)
     if not match:
@@ -27,13 +27,13 @@ for name in NAMES:
         continue
 
     raw = match.group(1)
-    if re.search(r"\\$(?:[A-Za-z_]|\\{)", raw):
+    if re.search(r"\$(?:[A-Za-z_]|\{)", raw):
         print(f"ERROR: {name} contains Kotlin interpolation; refusing non-runtime-equivalent extraction", flush=True)
         failed = True
         continue
 
     # Kotlin trimIndent removes the common indentation and surrounding blank lines.
-    shader = textwrap.dedent(raw).strip("\\n") + "\\n"
+    shader = textwrap.dedent(raw).strip("\n") + "\n"
     path = Path(f"/tmp/{name}.frag")
     path.write_text(shader, encoding="utf-8")
     print(f"===== {name}: glslangValidator -S frag {path} =====", flush=True)
