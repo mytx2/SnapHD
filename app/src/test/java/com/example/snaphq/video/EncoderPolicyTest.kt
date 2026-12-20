@@ -21,7 +21,7 @@ class EncoderPolicyTest {
         assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(1080, 2400, 30, null))
         assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(1080, 2400, 60, null))
         assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(3840, 2160, 30, null))
-        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, LevelSelector.selectHevcMainTierLevel(2560, 16, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31, LevelSelector.selectHevcMainTierLevel(2560, 16, 30, null))
         assertNull(LevelSelector.selectHevcMainTierLevel(1920, 1080, 30, setOf(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel5)))
         assertNull(LevelSelector.selectHevcMainTierLevel(1920, 1080, 30, emptySet()))
     }
