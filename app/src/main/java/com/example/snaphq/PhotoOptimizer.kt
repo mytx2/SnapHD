@@ -1742,7 +1742,8 @@ void main() {
             linearRgb = gamutCompress(okLabToLinear(vec3(Lout, abOut)));
         } else {
             float hueD = abs(atan(sin(h - SKIN_H), cos(h - SKIN_H)));
-            float hueSkin = 1.0 - smoothstep(radians(24.0), radians(48.0), hueD);
+            float hueOffset = hueD / radians(24.0);
+            float hueSkin = exp(-hueOffset * hueOffset);
             float cW = smoothstep(0.025, 0.05, C) * (1.0 - smoothstep(0.10, 0.145, C));
             float lW = smoothstep(0.34, 0.50, L) * (1.0 - smoothstep(0.93, 0.99, L));
             float skinV2 = hueSkin * cW * lW;
