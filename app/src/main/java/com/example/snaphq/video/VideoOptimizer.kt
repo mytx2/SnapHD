@@ -161,12 +161,12 @@ private object StreamScan {
                 val bits = if (size > 0L) size * 8.0 else 0.0
                 samples.add(FrameSample(pts, bits, isSync))
                 if (isSync) syncPtsList.add(pts)
-                minPtsUs = minOf(minPtsUs, pts)
-                maxPtsUs = maxOf(maxPtsUs, pts)
-                if (samples.size > FpsEstimator.MAX_N) extraSamples++
-                if (extraSamples >= 8 &&
-                    (samples.size >= FpsEstimator.MAX_N ||
-                        (samples.size >= 5 && maxPtsUs - minPtsUs >= FpsEstimator.MAX_SPAN_US))) {
+                if (pts < minPtsUs) minPtsUs = pts
+                if (pts > maxPtsUs) maxPtsUs = pts
+                val reachedBound = samples.size >= FpsEstimator.MAX_N ||
+                    (samples.size >= 5 && maxPtsUs - minPtsUs >= FpsEstimator.MAX_SPAN_US)
+                if (reachedBound) extraSamples++
+                if (extraSamples >= 8) {
                     break
                 }
                 if (!extractor.advance()) break
