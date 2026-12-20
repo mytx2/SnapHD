@@ -3256,6 +3256,7 @@ private class TranscodeSession(
                         val sampledProfile = try {
                             sampleVideoSceneProfile()
                         } catch (t: Throwable) {
+                            profileFallbackReason = "sampling_failed"
                             Log.w("SnapHD", "VideoProfileAnalyzer skipped: ${t.javaClass.simpleName} - ${t.message}")
                             null
                         }
@@ -3426,7 +3427,7 @@ private class TranscodeSession(
         if (hdrType > 0 || durationUs <= 0L) return null
 
         val (profW, profH) = profileDimensions()
-        val program = GlUtil.createProgram(COLOR_VERTEX_SHADER, PRE_SDR_FRAGMENT_SHADER)
+        var program = 0
         var tex = 0
         var fbo = 0
         val frames = ArrayList<ByteArray>(12)
@@ -3435,6 +3436,7 @@ private class TranscodeSession(
         val texMat = FloatArray(16)
         val info = MediaCodec.BufferInfo()
         try {
+            program = GlUtil.createProgram(COLOR_VERTEX_SHADER, PRE_SDR_FRAGMENT_SHADER)
             val texArr = IntArray(1)
             GLES20.glGenTextures(1, texArr, 0)
             tex = texArr[0]
@@ -3571,14 +3573,12 @@ private class TranscodeSession(
             if (fbo != 0) try { GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0) } catch (_: Throwable) {}
             if (tex != 0) try { GLES20.glDeleteTextures(1, intArrayOf(tex), 0) } catch (_: Throwable) {}
             try { GLES20.glDeleteProgram(program) } catch (_: Throwable) {}
-            try {
-                dec.flush()
-                ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                temporalState.reset()
-                hasPrevFrame = false
-                pingIdx = 0
-                frameSignal.drainPermits()
-            } catch (_: Throwable) {}
+            try { dec.flush() } catch (_: Throwable) {}
+            try { ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC) } catch (_: Throwable) {}
+            temporalState.reset()
+            hasPrevFrame = false
+            pingIdx = 0
+            frameSignal.drainPermits()
         }
     }
 
@@ -3696,15 +3696,12 @@ private class TranscodeSession(
                 try { GLES20.glDeleteProgram(probeProgram) } catch (_: Throwable) {}
                 probeProgram = 0
             }
-            try {
-                dec.flush()
-                ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                temporalState.reset()
-                hasPrevFrame = false
-                pingIdx = 0
-                frameSignal.drainPermits()
-            } catch (_: Throwable) {
-            }
+            try { dec.flush() } catch (_: Throwable) {}
+            try { ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC) } catch (_: Throwable) {}
+            temporalState.reset()
+            hasPrevFrame = false
+            pingIdx = 0
+            frameSignal.drainPermits()
         }
         confirmedCutPtsUs = if (detectCuts) probe.confirmedCutPtsUs() else emptyList()
         return probe.result()
