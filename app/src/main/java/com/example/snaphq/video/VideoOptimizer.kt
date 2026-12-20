@@ -420,7 +420,8 @@ internal fun buildPreGradeTemporalPasses(
 ): List<AliasPass> {
     val producerIds = if (useWiener) setOf("cvt", "wienerH", "wienerV") else setOf("cvt")
     val producers = legacyPasses.filter { it.id in producerIds }
-    val downstream = legacyPasses.filter { it.id !in producerIds && it.id != "post0" }
+    val excludedIds = producerIds + setOf("wienerH", "wienerV", "post0")
+    val downstream = legacyPasses.filter { it.id !in excludedIds }
         .map { pass ->
             pass.copy(reads = pass.reads.map { if (it == "G0" || it == "G0W") "ping0" else it })
         }
