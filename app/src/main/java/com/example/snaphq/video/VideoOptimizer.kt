@@ -59,7 +59,9 @@ import com.example.snaphq.video.Phase1BFlags
 import com.example.snaphq.video.TemporalState
 import com.example.snaphq.video.ShotCutTracker
 import com.example.snaphq.video.TransferState
-import com.example.snaphq.video.resolveTransferState
+import com.example.snaphq.video.resolveTransferContract
+import com.example.snaphq.video.hasTenBitOrHdrCodecProfile
+import com.example.snaphq.video.isVerifiedEightBitCodecProfile
 import com.example.snaphq.video.floorTo8
 import com.example.snaphq.video.nominalSourceFps
 import com.example.snaphq.video.ColorModelMath
@@ -3016,6 +3018,9 @@ private class TranscodeSession(
     private var sourceStandard: Int? = null
     private var sourceRange: Int? = null
     private var decoderTransferState = TransferState.TRANSFER_UNRESOLVED
+    private var decoderTransferSource = "unresolved"
+    private var decoderTransferProvenanceLogged = false
+    private var decoderOutputFormat: MediaFormat? = null
     private var configuredEncoderMime = "unknown"
     private var configuredEncoderProfile = "unspecified"
     private var configuredEncoderTier = "unspecified"
@@ -3249,8 +3254,11 @@ private class TranscodeSession(
             ) {
                 when {
                     hdrType > 0 -> profileFallbackReason = "hdr_unmapped"
-                    (sourceStandard != null && sourceStandard != MediaFormat.COLOR_STANDARD_BT709) ||
-                        (sourceTransfer != null && sourceTransfer != MediaFormat.COLOR_TRANSFER_SDR_VIDEO) ->
+                    sourceTransfer == null || sourceTransfer == 0 ->
+                        profileFallbackReason = "sdr_transfer_untagged"
+                    sourceTransfer != MediaFormat.COLOR_TRANSFER_SDR_VIDEO ->
+                        profileFallbackReason = "sdr_not_rec709"
+                    sourceStandard != null && sourceStandard != MediaFormat.COLOR_STANDARD_BT709 ->
                         profileFallbackReason = "sdr_not_rec709"
                     else -> {
                         val sampledProfile = try {
@@ -3325,11 +3333,20 @@ private class TranscodeSession(
         val format = extractor.getTrackFormat(videoTrack)
         inputVideoFormat = format
 
-        sourceTransfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else null
-        sourceStandard = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else null
-        sourceRange = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) format.getInteger(MediaFormat.KEY_COLOR_RANGE) else null
+        if (options.phase1b.transferContractV2) {
+            sourceTransfer = safeFormatInteger(format, MediaFormat.KEY_COLOR_TRANSFER)
+            sourceStandard = safeFormatInteger(format, MediaFormat.KEY_COLOR_STANDARD)
+            sourceRange = safeFormatInteger(format, MediaFormat.KEY_COLOR_RANGE)
+        } else {
+            // Preserve the pre-6a LEGACY metadata path exactly.
+            sourceTransfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else null
+            sourceStandard = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else null
+            sourceRange = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) format.getInteger(MediaFormat.KEY_COLOR_RANGE) else null
+        }
         Log.i(TAG, "source_color transfer=$sourceTransfer standard=$sourceStandard range=$sourceRange path=inline_v8")
-        val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+        val transfer = if (options.phase1b.transferContractV2) {
+            sourceTransfer ?: 0
+        } else if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
             format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
         } else {
             0
@@ -4742,6 +4759,107 @@ private class TranscodeSession(
         hasPrevFrame = true
     }
 
+    private fun safeFormatInteger(format: MediaFormat, key: String): Int? = try {
+        if (format.containsKey(key)) format.getInteger(key) else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun hasHdrStaticInfo(format: MediaFormat): Boolean = try {
+        if (!format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) false
+        else format.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.duplicate()?.hasRemaining() == true
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun hasTenBitOrHdrCodecProfile(format: MediaFormat): Boolean {
+        val mime = try { format.getString(MediaFormat.KEY_MIME) } catch (_: Throwable) { null }
+        return hasTenBitOrHdrCodecProfile(
+            mime,
+            safeFormatInteger(format, MediaFormat.KEY_PROFILE),
+            safeFormatInteger(format, "bit-depth")
+        )
+    }
+
+    private fun isVerifiedEightBitCodecProfile(format: MediaFormat): Boolean {
+        val mime = try { format.getString(MediaFormat.KEY_MIME) } catch (_: Throwable) { null }
+        return isVerifiedEightBitCodecProfile(
+            mime,
+            safeFormatInteger(format, MediaFormat.KEY_PROFILE),
+            safeFormatInteger(format, "bit-depth")
+        )
+    }
+
+    private fun transferDiagnostic(outFmt: MediaFormat): String {
+        val input = inputVideoFormat
+        val mime = try { input.getString(MediaFormat.KEY_MIME) ?: "missing" } catch (_: Throwable) { "missing" }
+        val profile = safeFormatInteger(input, MediaFormat.KEY_PROFILE)?.toString() ?: "missing"
+        fun value(format: MediaFormat, key: String): String =
+            safeFormatInteger(format, key)?.toString() ?: "missing"
+        val hdrStatic = hasHdrStaticInfo(input) || hasHdrStaticInfo(outFmt)
+        val width = safeFormatInteger(outFmt, MediaFormat.KEY_WIDTH)
+            ?: safeFormatInteger(input, MediaFormat.KEY_WIDTH)
+        val height = safeFormatInteger(outFmt, MediaFormat.KEY_HEIGHT)
+            ?: safeFormatInteger(input, MediaFormat.KEY_HEIGHT)
+        return "mime=$mime profile=$profile hdrType=$hdrType " +
+            "in(std=${value(input, MediaFormat.KEY_COLOR_STANDARD)},tr=${value(input, MediaFormat.KEY_COLOR_TRANSFER)},rng=${value(input, MediaFormat.KEY_COLOR_RANGE)}) " +
+            "out(std=${value(outFmt, MediaFormat.KEY_COLOR_STANDARD)},tr=${value(outFmt, MediaFormat.KEY_COLOR_TRANSFER)},rng=${value(outFmt, MediaFormat.KEY_COLOR_RANGE)}) " +
+            "hdrStatic=$hdrStatic wxh=${width ?: "missing"}x${height ?: "missing"}"
+    }
+
+    private fun logTransferProvenance(diagnostic: String) {
+        if (decoderTransferProvenanceLogged) return
+        decoderTransferProvenanceLogged = true
+        val reason = if (decoderTransferState == TransferState.SDR_UNTAGGED_ASSUMED) {
+            " reason=untagged_8bit_sdr"
+        } else ""
+        Log.i(TAG, "B0 transfer=$decoderTransferState source=$decoderTransferSource$reason $diagnostic")
+    }
+
+    private fun resolveDecoderTransfer(outFmt: MediaFormat) {
+        decoderOutputFormat = outFmt
+        val input = inputVideoFormat
+        val outputTransfer = safeFormatInteger(outFmt, MediaFormat.KEY_COLOR_TRANSFER)
+        val inputTransfer = safeFormatInteger(input, MediaFormat.KEY_COLOR_TRANSFER)
+        val outputStandard = safeFormatInteger(outFmt, MediaFormat.KEY_COLOR_STANDARD)
+        val inputStandard = safeFormatInteger(input, MediaFormat.KEY_COLOR_STANDARD)
+        // The source track carries the encoded codec profile. Decoder output is
+        // commonly raw video and may omit KEY_PROFILE entirely.
+        val profileRisk = hasTenBitOrHdrCodecProfile(input)
+        val dolbyVision = try {
+            input.getString(MediaFormat.KEY_MIME)?.equals("video/dolby-vision", true) == true
+        } catch (_: Throwable) { false }
+        val resolution = resolveTransferContract(
+            outputTransfer = outputTransfer,
+            inputTransfer = inputTransfer,
+            outputStandard = outputStandard,
+            inputStandard = inputStandard,
+            hdrType = hdrType,
+            hdrStaticInfoPresent = hasHdrStaticInfo(input) || hasHdrStaticInfo(outFmt),
+            hasTenBitOrHdrProfile = profileRisk,
+            hasVerifiedEightBitProfile = isVerifiedEightBitCodecProfile(input),
+            isDolbyVision = dolbyVision,
+            sdrVideo = MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+            st2084 = MediaFormat.COLOR_TRANSFER_ST2084,
+            hlg = MediaFormat.COLOR_TRANSFER_HLG,
+            bt2020 = MediaFormat.COLOR_STANDARD_BT2020
+        )
+        decoderTransferState = resolution.state
+        decoderTransferSource = resolution.source
+        hdrType = when (resolution.state) {
+            TransferState.SDR_CONFIRMED, TransferState.SDR_UNTAGGED_ASSUMED -> 0
+            TransferState.HDR_CONFIRMED -> when (resolution.transfer) {
+                MediaFormat.COLOR_TRANSFER_ST2084 -> 1
+                MediaFormat.COLOR_TRANSFER_HLG -> 2
+                else -> -1
+            }
+            TransferState.TRANSFER_UNRESOLVED -> -1
+        }
+        if (decoderTransferState != TransferState.TRANSFER_UNRESOLVED) {
+            logTransferProvenance(transferDiagnostic(outFmt))
+        }
+    }
+
     private fun buildCleanDecoderFormat(src: MediaFormat): MediaFormat {
         val mime = src.getString(MediaFormat.KEY_MIME)
             ?: throw IllegalArgumentException("Video track has no MIME type")
@@ -4919,18 +5037,7 @@ private class TranscodeSession(
                 pingIdx = 0
                 val outFmt = dec.outputFormat
                 if (options.phase1b.transferContractV2) {
-                    val hasTransfer = outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)
-                    val outTransfer = if (hasTransfer) outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else null
-                    decoderTransferState = resolveTransferState(hasTransfer, outTransfer,
-                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaFormat.COLOR_TRANSFER_ST2084, MediaFormat.COLOR_TRANSFER_HLG)
-                    hdrType = when (decoderTransferState) {
-                        TransferState.SDR_CONFIRMED -> 0
-                        TransferState.HDR_CONFIRMED -> if (outTransfer == MediaFormat.COLOR_TRANSFER_ST2084) 1 else if (outTransfer == MediaFormat.COLOR_TRANSFER_HLG) 2 else -1
-                        TransferState.TRANSFER_UNRESOLVED -> -1
-                    }
-                    Log.i(TAG, "decoder_color sourceTransfer=$sourceTransfer sourceStandard=$sourceStandard sourceRange=$sourceRange outTransfer=${outTransfer ?: "missing"} " +
-                        "outStandard=${if (outFmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) outFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) else "missing"} " +
-                        "outRange=${if (outFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) outFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) else "missing"} resolved=$decoderTransferState")
+                    resolveDecoderTransfer(outFmt)
                 } else if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                     val outTransfer = outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
                     hdrType = when (outTransfer) {
@@ -4942,8 +5049,19 @@ private class TranscodeSession(
             } else if (outIdx >= 0) {
                 idleLoops = 0
                 val validFrame = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
-                if (validFrame && options.phase1b.transferContractV2 && decoderTransferState == TransferState.TRANSFER_UNRESOLVED) {
-                    throw IllegalStateException("Decoder output transfer is unresolved; refusing an assumed SDR/HDR conversion")
+                if (validFrame && options.phase1b.transferContractV2) {
+                    if (decoderTransferState == TransferState.TRANSFER_UNRESOLVED) {
+                        // Some codec implementations expose their final format without
+                        // delivering INFO_OUTPUT_FORMAT_CHANGED before the first frame.
+                        resolveDecoderTransfer(dec.outputFormat)
+                    }
+                    if (decoderTransferState == TransferState.TRANSFER_UNRESOLVED) {
+                        val diagnostic = transferDiagnostic(decoderOutputFormat ?: dec.outputFormat)
+                        logTransferProvenance(diagnostic)
+                        throw IllegalStateException(
+                            "Decoder output transfer is unresolved; refusing an assumed SDR/HDR conversion; $diagnostic"
+                        )
+                    }
                 }
                 val framePtsUs = resolveFramePtsUs(info.presentationTimeUs, 0L)
                 val grid = frameGrid2to1
