@@ -2543,68 +2543,78 @@ private class TranscodeSession(
         fun fitsSizeAndRate(info: MediaCodecInfo, mime: String): Boolean = try {
             info.getCapabilitiesForType(mime).videoCapabilities
                 ?.areSizeAndRateSupported(outWidth, outHeight, outFps.toDouble()) ?: true
-        } catch (_: Exception) {
-            true
+        } catch (_: Exception) { true }
+
+        fun startWithLadder(info: MediaCodecInfo, mime: String, advanced: Boolean): Boolean {
+            val isHevc = mime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            val chosenProfile = if (advanced) {
+                if (isHevc) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                else MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+            } else 0
+            val codecRef = arrayOfNulls<MediaCodec>(1)
+            val optional = buildList {
+                if (EncoderPolicy.allowFrameDropSupported(Build.VERSION.SDK_INT)) {
+                    add(ConfigureLadder.OptionalStep<MediaFormat>("allow-frame-drop") {
+                        it.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
+                    })
+                }
+                val maxB = EncoderPolicy.resolveMaxBFrames(requestedMaxBFrames, chosenProfile, isHevc)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && maxB != null) {
+                    add(ConfigureLadder.OptionalStep<MediaFormat>("max-b-frames") {
+                        it.setInteger(MediaFormat.KEY_MAX_B_FRAMES, maxB)
+                    })
+                }
+            }
+            return try {
+                val result = ConfigureLadder.configureAndStart(
+                    createCodec = {
+                        val c = MediaCodec.createByCodecName(info.name)
+                        codecRef[0] = c
+                        object : ConfigureLadder.CodecHandle<MediaFormat, Surface> {
+                            override fun configure(format: MediaFormat) {
+                                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            }
+                            override fun reset() = c.reset()
+                            override fun createInputSurface(): Surface = c.createInputSurface()
+                            override fun start() = c.start()
+                            override fun release() = c.release()
+                        }
+                    },
+                    buildFormat = { accepted ->
+                        buildEncoderFormat(mime, advanced, info).also { format ->
+                            accepted.forEach { apply -> apply(format) }
+                        }
+                    },
+                    steps = optional,
+                    isKeyRejection = { t ->
+                        t is IllegalArgumentException || t is UnsupportedOperationException
+                    },
+                    releaseSurface = { it.release() }
+                )
+                encoder = codecRef[0] ?: throw IllegalStateException("Encoder adapter lost codec")
+                encoderInputSurface = result.surface
+                Log.i(TAG, "Encoder ${info.name} up: $mime ${outWidth}x${outHeight}@${outFps} ${bitRate}bps accepted=${result.acceptedKeys} rejected=${result.rejectedKeys}")
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Encoder ${info.name} advanced=$advanced failed: $e")
+                false
+            }
         }
 
         val mimesToTry = listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
         val allInfos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
             .filter { isHardwareEncoderInfo(it) }
             .sortedBy { if (isQualcommCodec(it.name)) 0 else 1 }
-
         for (mime in mimesToTry) {
             val candidates = allInfos
                 .filter { info -> info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
                 .filter { fitsSizeAndRate(it, mime) }
-
             for (info in candidates) {
-                for (advanced in listOf(true, false)) {
-                    var codec: MediaCodec? = null
-                    var surface: Surface? = null
-                    try {
-                        codec = MediaCodec.createByCodecName(info.name)
-                        codec.configure(
-                            buildEncoderFormat(mime, advanced, info),
-                            null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
-                        )
-                        surface = codec.createInputSurface()
-                        codec.start()
-                        encoder = codec
-                        encoderInputSurface = surface
-                        Log.i(TAG, "Encoder ${info.name} up: $mime ${outWidth}x$outHeight@$outFps ${bitRate}bps")
-                        return
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Encoder ${info.name} advanced=$advanced failed: $e")
-                        try { surface?.release() } catch (_: Exception) {}
-                        try { codec?.release() } catch (_: Exception) {}
-                    }
-                }
+                if (startWithLadder(info, mime, true)) return
+                if (startWithLadder(info, mime, false)) return
             }
         }
-
-        val fallbackMime = MediaFormat.MIMETYPE_VIDEO_AVC
-        var fallback = MediaCodec.createEncoderByType(fallbackMime)
-        try {
-            fallback.configure(
-                buildEncoderFormat(fallbackMime, true, fallback.codecInfo),
-                null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
-            )
-        } catch (_: Exception) {
-            fallback.release()
-            fallback = MediaCodec.createEncoderByType(fallbackMime)
-            try {
-                fallback.configure(
-                    buildEncoderFormat(fallbackMime, false, fallback.codecInfo),
-                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
-                )
-            } catch (e: Exception) {
-                fallback.release()
-                throw e
-            }
-        }
-        encoder = fallback
-        encoderInputSurface = fallback.createInputSurface()
-        fallback.start()
+        throw IllegalStateException("No compatible hardware AVC/HEVC encoder could be configured")
     }
 
     private fun drainVideoEncoder(endOfStream: Boolean) {
