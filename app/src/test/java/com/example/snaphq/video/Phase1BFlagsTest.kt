@@ -17,7 +17,12 @@ class Phase1BFlagsTest {
         assertTrue(json.contains("\"transferContractV2\":true"))
         assertTrue(json.contains("\"transportPolicyV2\":true"))
         assertTrue(json.contains("\"disableWienerMeanBlur\":true"))
+        assertTrue(json.contains("\"appearanceMode\":0"))
+        assertTrue(json.contains("\"toneStrength\":1.0"))
         assertEquals(1, Phase1BFlags.DIAG_TONE1.toneMode)
         assertEquals(0.25f, Phase1BFlags.DIAG_TONE1.toneLiftLambda, 0f)
+        assertEquals(1, Phase1BFlags.PILOT_TONE2.appearanceMode)
+        assertEquals(2, Phase1BFlags.PILOT_TONE2.toneMode)
+        assertEquals(1.0f, Phase1BFlags.PILOT_TONE2.toneStrength, 0f)
     }
 }

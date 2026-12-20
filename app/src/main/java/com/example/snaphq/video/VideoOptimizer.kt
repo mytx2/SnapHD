@@ -1,5 +1,6 @@
 package com.example.snaphq
 
+import com.example.snaphq.video.RadianceToneMath
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.SurfaceTexture
@@ -1003,6 +1004,11 @@ uniform float uShadowLift;
 uniform int uChromaSmoothEnabled;
 uniform int uToneMode;
 uniform float uToneLiftLambda;
+uniform int uAppearanceMode;
+uniform float uToneStrength;
+uniform float uToneKnotsX[13];
+uniform float uToneKnotsY[13];
+uniform float uToneTangents[13];
 uniform int uThreshSpace;
 
 const vec3  LUMA709       = vec3(0.2126, 0.7152, 0.0722);
@@ -1083,6 +1089,29 @@ float shadowWindow(float Lb) {
     return smoothstep(0.03, 0.12, Lb) * (1.0 - smoothstep(0.18, 0.45, Lb));
 }
 
+float srgbOetf(float y) {
+    float v = clamp(y, 0.0, 1.0);
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+float srgbEotf(float p) {
+    float v = clamp(p, 0.0, 1.0);
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+float evalToneSpline(float p) {
+    float x = clamp(p, 0.0, 1.0);
+    int i = 0;
+    for (int j = 0; j < 12; ++j) { if (x > uToneKnotsX[j + 1]) i = j + 1; }
+    i = min(i, 11);
+    float h = uToneKnotsX[i + 1] - uToneKnotsX[i];
+    float t = (x - uToneKnotsX[i]) / h;
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return clamp((2.0*t3 - 3.0*t2 + 1.0)*uToneKnotsY[i] +
+        (t3 - 2.0*t2 + t)*h*uToneTangents[i] +
+        (-2.0*t3 + 3.0*t2)*uToneKnotsY[i + 1] +
+        (t3 - t2)*h*uToneTangents[i + 1], 0.0, 1.0);
+}
+
 float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma, float thresholdMag, float thresholdLuma) {
     float win       = shadowWindow(lumaBlur);
     float T         = max(jndThreshold(thresholdLuma), max(uNoiseFloor, thresholdMag));
@@ -1109,6 +1138,16 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma, fl
     if (uToneMode == 0) {
         sCurve = K_SCURVE * L * (1.0 - L) * (L - K_PIVOT);
         lift = uShadowLift * win * smoothstep(0.02, 0.07, L);
+    } else if (uAppearanceMode == 1 && uToneMode == 2) {
+        sCurve = 0.0;
+        lift = 0.0;
+        float y = gamToLin(L);
+        if (y > 1.0e-6 && y < 1.0) {
+            float a = clamp(uToneStrength, 0.4, 1.2);
+            float p = srgbOetf(y);
+            float pNew = clamp(p + a * (evalToneSpline(p) - p), 0.0, 1.0);
+            liftedL = linToGam(srgbEotf(pNew));
+        }
     } else {
         sCurve = 0.0;
         lift = 0.0;
@@ -2206,6 +2245,11 @@ private class TranscodeSession(
     private var cgChromaSmoothEnabledLoc = -1
     private var cgToneModeLoc = -1
     private var cgToneLiftLambdaLoc = -1
+    private var cgAppearanceModeLoc = -1
+    private var cgToneStrengthLoc = -1
+    private var cgToneKnotsXLoc = -1
+    private var cgToneKnotsYLoc = -1
+    private var cgToneTangentsLoc = -1
     private var cgThreshSpaceLoc = -1
     private var requestedMaxBFrames: Int = 0
 
@@ -2990,6 +3034,11 @@ private class TranscodeSession(
         cgChromaSmoothEnabledLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uChromaSmoothEnabled")
         cgToneModeLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneMode")
         cgToneLiftLambdaLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneLiftLambda")
+        cgAppearanceModeLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uAppearanceMode")
+        cgToneStrengthLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneStrength")
+        cgToneKnotsXLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneKnotsX[0]")
+        cgToneKnotsYLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneKnotsY[0]")
+        cgToneTangentsLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneTangents[0]")
         cgThreshSpaceLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uThreshSpace")
 
         blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_OETF_DITHER_SHADER)
@@ -3278,6 +3327,11 @@ private class TranscodeSession(
         GLES20.glUniform1i(cgChromaSmoothEnabledLoc, if (options.phase1b.chromaSmooth) 1 else 0)
         GLES20.glUniform1i(cgToneModeLoc, options.phase1b.toneMode)
         GLES20.glUniform1f(cgToneLiftLambdaLoc, options.phase1b.toneLiftLambda.coerceIn(0f, 1f))
+        GLES20.glUniform1i(cgAppearanceModeLoc, options.phase1b.appearanceMode)
+        GLES20.glUniform1f(cgToneStrengthLoc, options.phase1b.toneStrength)
+        GLES20.glUniform1fv(cgToneKnotsXLoc, 13, RadianceToneMath.KNOTS_X, 0)
+        GLES20.glUniform1fv(cgToneKnotsYLoc, 13, RadianceToneMath.KNOTS_Y, 0)
+        GLES20.glUniform1fv(cgToneTangentsLoc, 13, RadianceToneMath.TANGENTS, 0)
         GLES20.glUniform1i(cgThreshSpaceLoc, options.phase1b.threshSpace)
         drawQuad(cgPosLoc, cgTexLoc)
 
