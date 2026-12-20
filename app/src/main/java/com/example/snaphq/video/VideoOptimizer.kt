@@ -50,6 +50,10 @@ import com.example.snaphq.video.LevelSelector
 import com.example.snaphq.video.FpsEstimator
 import com.example.snaphq.video.Phase1BFlags
 import com.example.snaphq.video.TemporalState
+import com.example.snaphq.video.TransferState
+import com.example.snaphq.video.resolveTransferState
+import com.example.snaphq.video.floorTo8
+import com.example.snaphq.video.nominalSourceFps
 
 enum class ColorPreset {
     NATURAL,
