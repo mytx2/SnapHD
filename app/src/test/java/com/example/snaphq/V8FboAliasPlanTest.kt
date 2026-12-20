@@ -23,7 +23,7 @@ class V8FboAliasPlanTest {
     fun preGradeTemporalPlanIncludesInitialSdrAndWienerProducers() {
         val passes = buildPreGradeTemporalPasses(legacyPasses, temporalSeeds, true, true)
         assertEquals(
-            listOf("cvt", "wienerH", "wienerV", "preTemporal0", "preTemporal1", "g1h", "g1v", "finalAcutance"),
+            listOf("cvt", "wienerH", "wienerV", "preTemporal0", "preTemporal1", "g1h", "g1v", "R0", "finalAcutance"),
             passes.map { it.id }
         )
         assertEquals(listOf("ping0"), passes.first { it.id == "g1h" }.reads)
@@ -45,7 +45,7 @@ class V8FboAliasPlanTest {
     fun preGradeTemporalPlanWithoutWienerStillPlansG0Producer() {
         val seeds = temporalSeeds.map { it.copy(reads = it.reads.map { name -> if (name == "G0W") "G0" else name }) }
         val passes = buildPreGradeTemporalPasses(legacyPasses, seeds, false, false)
-        assertEquals(listOf("cvt", "preTemporal0", "preTemporal1", "g1h", "g1v"), passes.map { it.id })
+        assertEquals(listOf("cvt", "preTemporal0", "preTemporal1", "g1h", "g1v", "R0"), passes.map { it.id })
         val dims = mapOf(
             "G0" to intArrayOf(1920, 1080), "ping0" to intArrayOf(1920, 1080),
             "ping1" to intArrayOf(1920, 1080), "G1Tmp" to intArrayOf(960, 1080),
