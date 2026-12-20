@@ -803,6 +803,8 @@ uniform float uSaoTau;
 uniform float uNoiseFloor;
 uniform float uHighClip;
 uniform int uLevel;
+uniform int uEoEnabled;
+uniform int uThreshSpace;
 
 out vec4 fragColor;
 
@@ -836,7 +838,7 @@ float flatnessOf(float sigma, float T, float lo, float hi) {
 }
 
 float deadZoneWeight(float mag, float T, float flatK) {
-    float teff = T * flatK + K_EPS;
+    float teff = T * max(flatK, 0.25) + K_EPS;
     return smoothstep(0.9 * teff, 2.4 * teff, mag);
 }
 
@@ -872,6 +874,20 @@ float eoCurvature(float c, float a, float b) {
     return (dp * dm > 0.0) ? (-sign(dp) * min(abs(dp), abs(dm))) : 0.0;
 }
 
+vec3 linearSrgbToOklab(vec3 c) {
+    float l = dot(c, vec3(0.4122214708, 0.5363325363, 0.0514459929));
+    float m = dot(c, vec3(0.2119034982, 0.6806995451, 0.1073969566));
+    float s = dot(c, vec3(0.0883024619, 0.2817188376, 0.6299787005));
+    l = (l == 0.0) ? 0.0 : sign(l) * pow(abs(l), 1.0 / 3.0);
+    m = (m == 0.0) ? 0.0 : sign(m) * pow(abs(m), 1.0 / 3.0);
+    s = (s == 0.0) ? 0.0 : sign(s) * pow(abs(s), 1.0 / 3.0);
+    return vec3(
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    );
+}
+
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     ivec2 maxL = textureSize(uLapTex, 0) - 1;
@@ -881,7 +897,9 @@ void main() {
     ivec2 g1Coord = (uLevel == 2) ? (coord << 1) : coord;
     ivec2 maxG1 = textureSize(uG1Tex, 0) - 1;
 
-    float yC = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord, ivec2(0), maxG1), 0).rgb);
+    vec3 g1CenterRgb = texelFetch(uG1Tex, clamp(g1Coord, ivec2(0), maxG1), 0).rgb;
+    float yC = lumaPerc(g1CenterRgb);
+    vec3 okCenter = linearSrgbToOklab(g1CenterRgb);
     float yL = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2(-1,  0), ivec2(0), maxG1), 0).rgb);
     float yR = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2( 1,  0), ivec2(0), maxG1), 0).rgb);
     float yU = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2( 0, -1), ivec2(0), maxG1), 0).rgb);
@@ -920,7 +938,7 @@ void main() {
     float yBase = clamp(dot(recon, LUMA709), 0.0, 1.0);
     float addLuma = limitDelta(d * g, yBase);
 
-    if (uLevel == 1 && uSaoLambda > 0.0) {
+    if (uLevel == 1 && uSaoLambda > 0.0 && uEoEnabled != 0) {
         float yUL = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2(-1, -1), ivec2(0), maxG1), 0).rgb);
         float yDR = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2( 1,  1), ivec2(0), maxG1), 0).rgb);
         float yUR = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2( 1, -1), ivec2(0), maxG1), 0).rgb);
@@ -955,6 +973,10 @@ uniform float uNoiseFloor;
 uniform float uMicroContrast;
 uniform float uVibrancy;
 uniform float uShadowLift;
+uniform int uChromaSmoothEnabled;
+uniform int uToneMode;
+uniform float uToneLiftLambda;
+uniform int uThreshSpace;
 
 const vec3  LUMA709       = vec3(0.2126, 0.7152, 0.0722);
 const float K_JND_SCALE   = 0.45;
@@ -1034,11 +1056,11 @@ float shadowWindow(float Lb) {
     return smoothstep(0.03, 0.12, Lb) * (1.0 - smoothstep(0.18, 0.45, Lb));
 }
 
-float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
+float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma, float thresholdMag, float thresholdLuma) {
     float win       = shadowWindow(lumaBlur);
-    float T         = max(jndThreshold(lumaBlur), uNoiseFloor);
+    float T         = max(jndThreshold(thresholdLuma), max(uNoiseFloor, thresholdMag));
     float flatK     = flatnessOf(sigma, T, P4_FLAT_LO, P4_FLAT_HI);
-    float edgeGuard = 1.0 - 0.75 * smoothstep(0.5 * uSigmaR0, 1.5 * uSigmaR0, sigma);
+    float edgeGuard = 1.0 - 0.75 * smoothstep(min(0.5 * uSigmaR0, P4_FLAT_HI * T), max(1.5 * uSigmaR0, P4_FLAT_HI * T + 1.0e-4), sigma);
 
     float detailRaw = L - lumaBlur;
     float detail    = detailRaw / (1.0 + abs(detailRaw) / K_DETAIL_KNEE);
@@ -1054,11 +1076,21 @@ float adaptiveLumaGrade(float L, float lumaBlur, float lumaFine, float sigma) {
     float flatFineGate = mix(0.08, 1.0, 1.0 - flatK);
     float fineGain  = uGain0 * midMask * w * edgeGuard * flatFineGate * shadowDetailGate;
 
-    float sCurve    = K_SCURVE * L * (1.0 - L) * (L - K_PIVOT);
-    float lift      = uShadowLift * win * smoothstep(0.02, 0.07, L);
-
-    float dY        = detail * g + fine * fineGain + L * lift + sCurve;
-    return clamp(L + limitDelta(dY, L), 0.0, 1.0);
+    float sCurve;
+    float lift;
+    float liftedL = L;
+    if (uToneMode == 0) {
+        sCurve = K_SCURVE * L * (1.0 - L) * (L - K_PIVOT);
+        lift = uShadowLift * win * smoothstep(0.02, 0.07, L);
+    } else {
+        sCurve = 0.0;
+        lift = 0.0;
+        float _lam = clamp(uToneLiftLambda, 0.0, 1.0);
+        float _om = 1.0 - L;
+        liftedL = clamp(L + _lam * L * _om * _om, 0.0, 1.0);
+    }
+    float dY = detail * g + fine * fineGain + L * lift + sCurve;
+    return clamp(liftedL + limitDelta(dY, L), 0.0, 1.0);
 }
 
 float cbrt1(float x) {
@@ -1169,9 +1201,24 @@ void main() {
     float lumaFine = 0.25 * (n1 + n2 + n3 + n4);
     float m5       = (L + n1 + n2 + n3 + n4) * 0.2;
     float v5       = (L*L + n1*n1 + n2*n2 + n3*n3 + n4*n4) * 0.2 - m5 * m5;
-    float sigma    = sqrt(max(v5, 0.0));
-
-    float Lg    = adaptiveLumaGrade(L, Lb, lumaFine, sigma);
+    float sigma = sqrt(max(v5, 0.0));
+    vec3 okCenter = linearToOKLab(c0);
+    vec3 okR = linearToOKLab(sR);
+    vec3 okL = linearToOKLab(sL);
+    vec3 okD = linearToOKLab(sD);
+    vec3 okU = linearToOKLab(sU);
+    vec3 okMean = (okCenter + okR + okL + okD + okU) * 0.2;
+    vec3 od0 = okCenter - okMean;
+    vec3 od1 = okR - okMean;
+    vec3 od2 = okL - okMean;
+    vec3 od3 = okD - okMean;
+    vec3 od4 = okU - okMean;
+    float varL = (od0.x * od0.x + od1.x * od1.x + od2.x * od2.x + od3.x * od3.x + od4.x * od4.x) * 0.2;
+    float varC = (od0.y * od0.y + od0.z * od0.z + od1.y * od1.y + od1.z * od1.z +
+        od2.y * od2.y + od2.z * od2.z + od3.y * od3.y + od3.z * od3.z +
+        od4.y * od4.y + od4.z * od4.z) * 0.2;
+    float thresholdMag = (uThreshSpace != 0) ? sqrt(varL + varC) : 0.0;
+    float Lg = adaptiveLumaGrade(L, Lb, lumaFine, sigma, thresholdMag, L);
     float ratio = clamp(gamToLin(Lg) / max(Y, 1.0e-4), 0.5, 3.0);
 
     vec3 mnN = min(c0, min(min(sR, sL), min(sD, sU))) * ratio;
@@ -1187,10 +1234,12 @@ void main() {
     float h  = atan(ab.y, ab.x + 1.0e-7);
 
     float chromaEdge = length(ab - labB.yz);
-    float pre = K_CHROMA_PRE * smoothstep(0.04, 0.12, chromaEdge);
-    float cTol   = 0.010 + 0.025 * (1.0 - smoothstep(0.08, 0.50, lab.x));
-    float cNoise = 0.80 * (1.0 - smoothstep(cTol, 3.0 * cTol, chromaEdge));
-    ab = mix(ab, labB.yz, max(pre, cNoise));
+    if (uChromaSmoothEnabled != 0) {
+        float pre = K_CHROMA_PRE * smoothstep(0.04, 0.12, chromaEdge);
+        float cTol = 0.010 + 0.025 * (1.0 - smoothstep(0.08, 0.50, lab.x));
+        float cNoise = 0.80 * (1.0 - smoothstep(cTol, 3.0 * cTol, chromaEdge));
+        ab = mix(ab, labB.yz, max(pre, cNoise));
+    }
     C  = length(ab);
     h  = atan(ab.y, ab.x + 1.0e-7);
 
@@ -1203,8 +1252,9 @@ void main() {
 
     float k    = uVibrancy * mix(0.30, 1.0, vibM) * lMask * skinK * yk * bleedG * hueGain(h);
     float capD = K_MAX_DC * hueCap(h) * mix(1.0, 0.45, skin);
-    float dC   = C * max(k, -0.5);
-    dC = capD * (1.0 - exp(-max(dC, 0.0) / capD));
+    float safeCap = max(capD, 1.0e-5);
+    float dC = C * max(k, -0.5);
+    dC = sign(dC) * safeCap * (1.0 - exp(-abs(dC) / safeCap));
 
     float dh = -radians(3.0) * hueBump(h, 100.0, 30.0)
              - 0.08 * hueDist(h, radians(50.0)) * skin;
@@ -1233,6 +1283,8 @@ uniform sampler2D uHistoryFrame;
 uniform float uMinAlpha;
 uniform float uVarianceGamma;
 uniform float uHistoryValid;
+uniform int uMotionBlurEnabled;
+uniform int uThreshSpace;
 
 const vec3  LUMA709     = vec3(0.2126, 0.7152, 0.0722);
 const float MAX_HALF    = 65000.0;
@@ -1268,12 +1320,30 @@ vec3 yCoCgToRgb(vec3 ycc) {
     return vec3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y);
 }
 
+vec3 linearSrgbToOklab(vec3 c) {
+    float l = dot(c, vec3(0.4122214708, 0.5363325363, 0.0514459929));
+    float m = dot(c, vec3(0.2119034982, 0.6806995451, 0.1073969566));
+    float s = dot(c, vec3(0.0883024619, 0.2817188376, 0.6299787005));
+    l = (l == 0.0) ? 0.0 : sign(l) * pow(abs(l), 1.0 / 3.0);
+    m = (m == 0.0) ? 0.0 : sign(m) * pow(abs(m), 1.0 / 3.0);
+    s = (s == 0.0) ? 0.0 : sign(s) * pow(abs(s), 1.0 / 3.0);
+    return vec3(
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    );
+}
+
 void main() {
     ivec2 coord    = ivec2(gl_FragCoord.xy);
     ivec2 maxCoord = textureSize(uCurrentFrame, 0) - 1;
     ivec2 c0       = clamp(coord, ivec2(0), maxCoord);
 
     vec3 currLin = sanitize(texelFetch(uCurrentFrame, c0, 0).rgb);
+    if (uMotionBlurEnabled == 0) {
+        fragColor = vec4(currLin, 1.0);
+        return;
+    }
     if (uHistoryValid < 0.5) {
         fragColor = vec4(currLin, 1.0);
         return;
@@ -1309,7 +1379,13 @@ void main() {
 
             vec3 yc = rgbToYCoCg(pc);
             vec3 yh = rgbToYCoCg(ph);
-            csad += length(yc.yz - yh.yz);
+            if (uThreshSpace != 0) {
+                vec3 okCurr = linearSrgbToOklab(sanitize(texelFetch(uCurrentFrame, sc, 0).rgb));
+                vec3 okHist = linearSrgbToOklab(sanitize(texelFetch(uHistoryFrame, sc, 0).rgb));
+                csad += length(okCurr.yz - okHist.yz);
+            } else {
+                csad += length(yc.yz - yh.yz);
+            }
 
             vec3 d = yc - yccC;
             m1 += d;
