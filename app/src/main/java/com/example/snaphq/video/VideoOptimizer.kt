@@ -62,6 +62,8 @@ import com.example.snaphq.video.TransferState
 import com.example.snaphq.video.resolveTransferState
 import com.example.snaphq.video.floorTo8
 import com.example.snaphq.video.nominalSourceFps
+import com.example.snaphq.video.ColorModelMath
+import com.example.snaphq.video.VideoSceneProfile
 
 enum class ColorPreset {
     NATURAL,
@@ -70,7 +72,8 @@ enum class ColorPreset {
 
 data class OptimizeOptions(
     val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
-    val phase1b: Phase1BFlags = Phase1BFlags()
+    val phase1b: Phase1BFlags = Phase1BFlags(),
+    val sceneProfile: VideoSceneProfile? = null
 )
 
 object VideoOptimizer {
@@ -1545,6 +1548,7 @@ uniform float uBroadStrength;
 uniform sampler2D uBfEff;
 uniform int uTextureConfidenceV2;
 uniform float uSigmaN;
+uniform int uColorModelV2;
 
 const vec3  LUMA709       = vec3(0.2126, 0.7152, 0.0722);
 const float K_JND_SCALE   = 0.45;
@@ -1789,6 +1793,22 @@ vec3 gamutClipOKLab(vec3 lab) {
     return okLabToLinear(vec3(lab.x, lab.yz * lo));
 }
 
+bool inGamutStrict(vec3 c) {
+    return all(greaterThanEqual(c, vec3(0.0))) && all(lessThanEqual(c, vec3(1.0)));
+}
+
+vec3 gamutClipOKLabStrict(vec3 lab) {
+    lab.x = clamp(lab.x, 0.0, 1.0);
+    vec3 rgb = okLabToLinear(lab);
+    if (inGamutStrict(rgb)) return rgb;
+    float lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 10; ++i) {
+        float mid = 0.5 * (lo + hi);
+        if (inGamutStrict(okLabToLinear(vec3(lab.x, lab.yz * mid)))) lo = mid; else hi = mid;
+    }
+    return okLabToLinear(vec3(lab.x, lab.yz * lo));
+}
+
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     ivec2 max0  = textureSize(uL0Tex, 0) - 1;
@@ -1882,27 +1902,45 @@ void main() {
 
     float skin   = skinWeight(lab.x, C, h);
     float yk     = yellowKeep(lab.x, h);
-    float skinK  = mix(1.0, 0.35, skin);
     float bleedG = 1.0 - 0.70 * smoothstep(0.03, 0.10, chromaEdge);
-    float lMask  = smoothstep(0.10, 0.30, lab.x) * (1.0 - smoothstep(0.85, 0.97, lab.x));
     float vibM   = 1.0 - smoothstep(0.04, 0.22, C);
-
-    float k    = uVibrancy * mix(0.30, 1.0, vibM) * lMask * skinK * yk * bleedG * hueGain(h);
-    float capD = K_MAX_DC * hueCap(h) * mix(1.0, 0.45, skin);
-    float safeCap = max(capD, 1.0e-5);
-    float dC = C * max(k, -0.5);
-    dC = sign(dC) * safeCap * (1.0 - exp(-abs(dC) / safeCap));
-
-    float dh = -radians(3.0) * hueBump(h, 100.0, 30.0)
-             - 0.08 * hueDist(h, radians(50.0)) * skin;
-    float cs = cos(dh), sn = sin(dh);
-    vec2 dir = ab / max(C, 1.0e-6);
-    dir = vec2(cs * dir.x - sn * dir.y, sn * dir.x + cs * dir.y);
-
-    float Cn = C + dC;
-    float Ln = lab.x - K_HK_GAIN * dC;
-
-    vec3 rgb = gamutClipOKLab(vec3(Ln, dir * Cn));
+    vec3 rgb;
+    if (uColorModelV2 == 0) {
+        float skinK  = mix(1.0, 0.35, skin);
+        float lMask  = smoothstep(0.10, 0.30, lab.x) * (1.0 - smoothstep(0.85, 0.97, lab.x));
+        float k    = uVibrancy * mix(0.30, 1.0, vibM) * lMask * skinK * yk * bleedG * hueGain(h);
+        float capD = K_MAX_DC * hueCap(h) * mix(1.0, 0.45, skin);
+        float safeCap = max(capD, 1.0e-5);
+        float dC = C * max(k, -0.5);
+        dC = sign(dC) * safeCap * (1.0 - exp(-abs(dC) / safeCap));
+        float dh = -radians(3.0) * hueBump(h, 100.0, 30.0)
+                 - 0.08 * hueDist(h, radians(50.0)) * skin;
+        float cs = cos(dh), sn = sin(dh);
+        vec2 dir = ab / max(C, 1.0e-6);
+        dir = vec2(cs * dir.x - sn * dir.y, sn * dir.x + cs * dir.y);
+        float Cn = C + dC;
+        float Ln = lab.x - K_HK_GAIN * dC;
+        rgb = gamutClipOKLab(vec3(Ln, dir * Cn));
+    } else {
+        float pLuma = srgbOetf(clamp(Y, 0.0, 1.0));
+        float neutralGuard = 1.0 - smoothstep(0.008, 0.035, C);
+        float hsGuard = smoothstep(0.03, 0.14, pLuma) * (1.0 - smoothstep(0.84, 0.97, pLuma));
+        float skinK = mix(1.0, 0.05, skin);
+        float k = uVibrancy * mix(0.30, 1.0, vibM) * hsGuard * skinK * yk * bleedG *
+            (1.0 - 0.96 * neutralGuard) * hueGain(h);
+        float capD = K_MAX_DC * hueCap(h) * mix(1.0, 0.15, skin);
+        float safeCap = max(capD, 1.0e-5);
+        float dC = C * max(k, -0.5);
+        dC = sign(dC) * safeCap * (1.0 - exp(-abs(dC) / safeCap));
+        float dh = (-radians(3.0) * hueBump(h, 100.0, 30.0)
+                 - 0.08 * hueDist(h, radians(50.0)) * skin) * (1.0 - neutralGuard);
+        float cs = cos(dh), sn = sin(dh);
+        vec2 dir = ab / max(C, 1.0e-6);
+        dir = vec2(cs * dir.x - sn * dir.y, sn * dir.x + cs * dir.y);
+        float Cn = C + dC;
+        float Ln = lab.x - K_HK_GAIN * dC;
+        rgb = gamutClipOKLabStrict(vec3(Ln, dir * Cn));
+    }
     fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 """.trimIndent()
@@ -2135,6 +2173,10 @@ const float GAMMA_MOVE  = 0.80;
 const float GAMMA_STILL = 1.30;
 
 vec3 sanitize(vec3 c)     { return clamp(c, 0.0, MAX_HALF); }
+float rec709Oetf(float y) {
+    float v = clamp(y, 0.0, 1.0);
+    return v < 0.018 ? 4.5 * v : 1.099 * pow(v, 0.45) - 0.099;
+}
 vec3 toPerceptual(vec3 c) { return sqrt(max(c, vec3(0.0))); }
 vec3 toLinear(vec3 p)     { p = max(p, vec3(0.0)); return p * p; }
 
@@ -2202,8 +2244,9 @@ void main() {
             float lx = dot(pc, LUMA709);
             float ly = dot(ph, LUMA709);
             if (uPreGradeTemporal == 1) {
-                sigmaSum += lx;
-                sigmaSumSq += lx * lx;
+                float sigmaLuma = rec709Oetf(dot(toLinear(pc), LUMA709));
+                sigmaSum += sigmaLuma;
+                sigmaSumSq += sigmaLuma * sigmaLuma;
             }
             float dx = lx - lxC;
             float dy = ly - lyC;
@@ -2326,6 +2369,10 @@ float srgbOetf(float y) {
     float v = clamp(y, 0.0, 1.0);
     return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
 }
+float rec709Oetf(float y) {
+    float v = clamp(y, 0.0, 1.0);
+    return v < 0.018 ? 4.5 * v : 1.099 * pow(v, 0.45) - 0.099;
+}
 float srgbEotf(float p) {
     float v = clamp(p, 0.0, 1.0);
     return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
@@ -2369,19 +2416,24 @@ void main() {
     float P = srgbOetf(clamp(Y, 0.0, 1.0));
     float pH = W_C0 * P;
     float pV = W_C0 * P;
-    float sum = P;
-    float sumSq = P * P;
+    float sigmaCenter = rec709Oetf(Y);
+    float sum = sigmaCenter;
+    float sumSq = sigmaCenter * sigmaCenter;
     for (int k = 1; k <= 3; ++k) {
         ivec2 dx = ivec2(k, 0), dy = ivec2(0, k);
         float h1 = srgbOetf(clamp(dot(texelFetch(uSrc, clamp(coord + dx, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
         float hm1 = srgbOetf(clamp(dot(texelFetch(uSrc, clamp(coord - dx, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
         float v1 = srgbOetf(clamp(dot(texelFetch(uSrc, clamp(coord + dy, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
         float vm1 = srgbOetf(clamp(dot(texelFetch(uSrc, clamp(coord - dy, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
+        float sh1 = rec709Oetf(clamp(dot(texelFetch(uSrc, clamp(coord + dx, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
+        float shm1 = rec709Oetf(clamp(dot(texelFetch(uSrc, clamp(coord - dx, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
+        float sv1 = rec709Oetf(clamp(dot(texelFetch(uSrc, clamp(coord + dy, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
+        float svm1 = rec709Oetf(clamp(dot(texelFetch(uSrc, clamp(coord - dy, ivec2(0), maxCoord), 0).rgb, LUMA709), 0.0, 1.0));
         float w = (k == 1) ? W_C1 : ((k == 2) ? W_C2 : W_C3);
         pH += w * (h1 + hm1);
         pV += w * (v1 + vm1);
-        sum += h1 + hm1 + v1 + vm1;
-        sumSq += h1*h1 + hm1*hm1 + v1*v1 + vm1*vm1;
+        sum += sh1 + shm1 + sv1 + svm1;
+        sumSq += sh1*sh1 + shm1*shm1 + sv1*sv1 + svm1*svm1;
     }
     float sigmaS = sqrt(max(0.0, sumSq / 13.0 - (sum / 13.0) * (sum / 13.0)));
     float texConf = smoothstep(0.8, 3.0, sigmaS / (max(uSigmaN, 0.0) + 1.0e-4));
@@ -2929,6 +2981,11 @@ private class TranscodeSession(
     private val options: OptimizeOptions,
     private val onProgress: (Int) -> Unit
 ) {
+    private val profile = options.sceneProfile
+    private val resolvedSigmaN = ColorModelMath.resolveSigmaN(
+        profileSigmaN = profile?.sigmaN,
+        isValid = profile != null && profile.okFrames > 0
+    )
 
     private companion object {
         const val TAG = "SnapHD-v8"
@@ -3154,6 +3211,7 @@ private class TranscodeSession(
     private var cgThreshSpaceLoc = -1
     private var cgTextureConfidenceLoc = -1
     private var cgSigmaNLoc = -1
+    private var cgColorModelV2Loc = -1
     private var tsPreGradeLoc = -1
     private var tsAlphaChromaLoc = -1
     private var tsAlphaLumaNoisyLoc = -1
@@ -3186,6 +3244,7 @@ private class TranscodeSession(
             prepareAudio()
             createOutput()
             Log.i(TAG, "phase1b=${options.phase1b.toJson()}")
+            Log.i(TAG, "sigmaN=$resolvedSigmaN source=${if (profile != null && profile.okFrames > 0) "profile" else "fallback"}")
             requestedMaxBFrames = options.phase1b.maxBFrames
             createEncoder()
             attachEncoderEglSurface()
@@ -3925,7 +3984,7 @@ private class TranscodeSession(
         recLevelLoc = GLES20.glGetUniformLocation(pyrReconProgram, "uLevel")
 
         clarityGradeProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER,
-            if (options.phase1b.textureConfidenceV2) CLARITY_GRADE_SHADER else CLARITY_GRADE_LEGACY_SHADER)
+            if (options.phase1b.textureConfidenceV2 || options.phase1b.colorModelV2) CLARITY_GRADE_SHADER else CLARITY_GRADE_LEGACY_SHADER)
         cgPosLoc = GLES20.glGetAttribLocation(clarityGradeProgram, "aPosition")
         cgTexLoc = GLES20.glGetAttribLocation(clarityGradeProgram, "aTextureCoord")
         cgL0Loc = GLES20.glGetUniformLocation(clarityGradeProgram, "uL0Tex")
@@ -3991,6 +4050,7 @@ private class TranscodeSession(
         cgThreshSpaceLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uThreshSpace")
         cgTextureConfidenceLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uTextureConfidenceV2")
         cgSigmaNLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uSigmaN")
+        cgColorModelV2Loc = GLES20.glGetUniformLocation(clarityGradeProgram, "uColorModelV2")
         if (options.phase1b.finalAcutance) {
             finalAcutanceProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, FINAL_ACUTANCE_SHADER)
             acutPosLoc = GLES20.glGetAttribLocation(finalAcutanceProgram, "aPosition")
@@ -4297,7 +4357,7 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(srcName))
         GLES20.glUniform1i(acutSrcLoc, 0)
-        GLES20.glUniform1f(acutSigmaNLoc, 0.004f)
+        GLES20.glUniform1f(acutSigmaNLoc, resolvedSigmaN)
         drawQuad(acutPosLoc, acutTexLoc)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
     }
@@ -4309,7 +4369,7 @@ private class TranscodeSession(
         val preGradeTemporal = options.phase1b.preGradeTemporal
         val textureConfidenceV2 = options.phase1b.textureConfidenceV2
         val finalAcutance = options.phase1b.finalAcutance
-        val sigmaN = 0.004f
+        val sigmaN = resolvedSigmaN
 
         runPreSdrTo("G0", blendWithHold)
         if (options.colorPreset == ColorPreset.NATURAL) {
@@ -4444,6 +4504,9 @@ private class TranscodeSession(
         GLES20.glUniform1i(cgThreshSpaceLoc, options.phase1b.threshSpace)
         GLES20.glUniform1i(cgTextureConfidenceLoc, if (textureConfidenceV2) 1 else 0)
         GLES20.glUniform1f(cgSigmaNLoc, sigmaN)
+        if (cgColorModelV2Loc >= 0) {
+            GLES20.glUniform1i(cgColorModelV2Loc, if (options.phase1b.colorModelV2) 1 else 0)
+        }
         drawQuad(cgPosLoc, cgTexLoc)
 
         if (!preGradeTemporal) runTemporalPass("work")
