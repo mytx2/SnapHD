@@ -269,12 +269,12 @@ private class TemporalProbe(private val size: Int, private val detectCuts: Boole
                 var cutDiff = 0.0
                 for (i in 0 until pixels) cutDiff += abs(curr[i] - stable[i])
                 val cutScore = (cutDiff / pixels.toDouble()).toFloat().coerceIn(0f, 1f)
-                val tracker = cutTracker!!
+                val tracker = requireNotNull(cutTracker) { "Cut detection enabled without a ShotCutTracker" }
                 if (cutScore >= CUT_SCORE_THRESHOLD) {
                     if (candidatePtsUs == null) candidatePtsUs = ptsUs
                     if (tracker.update(cutScore, CUT_SCORE_THRESHOLD)) {
-                        val firstCandidatePts = candidatePtsUs!!
-                        val cuts = cutPts!!
+                        val firstCandidatePts = requireNotNull(candidatePtsUs) { "Confirmed cut has no candidate presentation timestamp" }
+                        val cuts = requireNotNull(cutPts) { "Cut detection enabled without a cut timestamp collection" }
                         if (firstCandidatePts !in cuts) {
                             cuts.add(firstCandidatePts)
                             cuts.sort()
@@ -289,7 +289,7 @@ private class TemporalProbe(private val size: Int, private val detectCuts: Boole
                     lastStableLuma = curr.copyOf()
                 }
             } else {
-                cutTracker!!.reset()
+                requireNotNull(cutTracker) { "Cut detection enabled without a ShotCutTracker" }.reset()
                 candidatePtsUs = null
                 lastStableLuma = curr.copyOf()
             }
@@ -410,9 +410,26 @@ private class FrameGrid2to1(
     }
 }
 
-private data class AliasPass(val id: String, val reads: List<String>, val write: String)
+internal data class AliasPass(val id: String, val reads: List<String>, val write: String)
 
-private class V8FboAliasPlan private constructor(
+internal fun buildPreGradeTemporalPasses(
+    legacyPasses: List<AliasPass>,
+    temporalSeeds: List<AliasPass>,
+    useWiener: Boolean,
+    finalAcutance: Boolean
+): List<AliasPass> {
+    val producerIds = if (useWiener) setOf("cvt", "wienerH", "wienerV") else setOf("cvt")
+    val producers = legacyPasses.filter { it.id in producerIds }
+    val downstream = legacyPasses.filter { it.id !in producerIds && it.id != "post0" }
+        .map { pass ->
+            pass.copy(reads = pass.reads.map { if (it == "G0" || it == "G0W") "ping0" else it })
+        }
+    return producers + temporalSeeds + downstream + if (finalAcutance) {
+        listOf(AliasPass("finalAcutance", listOf("work"), "acutOut"))
+    } else emptyList()
+}
+
+internal class V8FboAliasPlan private constructor(
     val slotOf: Map<String, Int>,
     val slotDims: List<IntArray>,
     val slotLinear: BooleanArray
@@ -443,8 +460,21 @@ private class V8FboAliasPlan private constructor(
                 }
             }
 
+            for (pass in passes) {
+                for (read in pass.reads) {
+                    require(read !in dims || read in first) {
+                        "V8 FBO alias pass '${pass.id}' reads '$read' without a planned producer"
+                    }
+                }
+            }
             val order = first.keys.sortedWith(
-                compareBy<String>({ first[it]!! }, { dims[it]!![0] * dims[it]!![1] })
+                compareBy<String>(
+                    { requireNotNull(first[it]) { "V8 FBO alias plan has no first-use index for '$it'" } },
+                    {
+                        val d = requireNotNull(dims[it]) { "V8 FBO alias plan has no dimensions for '$it'" }
+                        d[0] * d[1]
+                    }
+                )
             )
             val slotLast = ArrayList<Int>()
             val slotDims = ArrayList<IntArray>()
@@ -452,8 +482,8 @@ private class V8FboAliasPlan private constructor(
             val slotOf = HashMap<String, Int>()
 
             for (name in order) {
-                val d = dims[name]!!
-                val f = first[name]!!
+                val d = requireNotNull(dims[name]) { "V8 FBO alias plan has no dimensions for '$name'" }
+                val f = requireNotNull(first[name]) { "V8 FBO alias plan has no first-use index for '$name'" }
                 var best = -1
                 for (s in slotDims.indices) {
                     if (slotDims[s][0] != d[0] || slotDims[s][1] != d[1]) continue
@@ -467,7 +497,7 @@ private class V8FboAliasPlan private constructor(
                     slotLinear += (name in linearSlots)
                     slotLast += -1
                 }
-                slotLast[best] = last[name]!!
+                slotLast[best] = requireNotNull(last[name]) { "V8 FBO alias plan has no last-use index for '$name'" }
                 slotOf[name] = best
             }
             return V8FboAliasPlan(slotOf, slotDims, BooleanArray(slotLinear.size) { slotLinear[it] })
@@ -513,10 +543,15 @@ private class FboPool(private val plan: V8FboAliasPlan) {
         created = true
     }
 
-    fun texOf(name: String): Int = tex[plan.slotOf[name]!!]
+    private fun slotFor(name: String): Int =
+        plan.slotOf[name] ?: throw IllegalStateException(
+            "V8 FBO alias plan has no slot for '$name'; allocated=${plan.slotOf.keys.sorted()}"
+        )
+
+    fun texOf(name: String): Int = tex[slotFor(name)]
 
     fun beginWrite(name: String) {
-        val s = plan.slotOf[name]!!
+        val s = slotFor(name)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[s])
         GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, discard, 0)
         GLES30.glViewport(0, 0, plan.slotDims[s][0], plan.slotDims[s][1])
@@ -2754,7 +2789,9 @@ private class StereoAacTranscoder(
                 if (!inputDone) {
                     val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
                     if (inIdx >= 0) {
-                        val inBuf = dec.getInputBuffer(inIdx)!!
+                        val inBuf = requireNotNull(dec.getInputBuffer(inIdx)) {
+                            "TemporalProbe decoder returned a null input buffer for index=$inIdx"
+                        }
                         val size = extractor.readSampleData(inBuf, 0)
                         if (size < 0) {
                             dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -2837,7 +2874,7 @@ private class StereoAacTranscoder(
                 continue
             }
             spins = 0
-            val buf = enc.getInputBuffer(idx)!!
+            val buf = requireNotNull(enc.getInputBuffer(idx)) { "Audio encoder returned a null input buffer for index=$idx" }
             buf.clear()
             var chunk = minOf(buf.remaining(), pcm.size - offset)
             chunk -= chunk % 4
@@ -3605,8 +3642,6 @@ private class TranscodeSession(
         val dec = decoder ?: return probe.result()
         val ex = videoExtractor ?: return probe.result()
         val info = MediaCodec.BufferInfo()
-        var pixelBuf: ByteBuffer? = null
-        var rgba: ByteArray? = null
         var decoded = 0
         var inputDone = false
         var idle = 0
@@ -3644,8 +3679,8 @@ private class TranscodeSession(
                 )
             }
 
-            pixelBuf = ByteBuffer.allocateDirect(PROBE_SIZE * PROBE_SIZE * 4).order(ByteOrder.nativeOrder())
-            rgba = ByteArray(PROBE_SIZE * PROBE_SIZE * 4)
+            val pixelBuf = ByteBuffer.allocateDirect(PROBE_SIZE * PROBE_SIZE * 4).order(ByteOrder.nativeOrder())
+            val rgba = ByteArray(PROBE_SIZE * PROBE_SIZE * 4)
             if (durationUs > 3_000_000L) {
                 ex.seekTo(durationUs / 3L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
@@ -3653,7 +3688,9 @@ private class TranscodeSession(
                 if (!inputDone) {
                     val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
                     if (inIdx >= 0) {
-                        val inBuf = dec.getInputBuffer(inIdx)!!
+                        val inBuf = requireNotNull(dec.getInputBuffer(inIdx)) {
+                            "TemporalProbe decoder returned a null input buffer for index=$inIdx"
+                        }
                         val sz = ex.readSampleData(inBuf, 0)
                         if (sz < 0) {
                             dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -3672,7 +3709,9 @@ private class TranscodeSession(
                         frameSignal.drainPermits()
                         dec.releaseOutputBuffer(outIdx, true)
                         awaitFrame()
-                        val st = surfaceTexture!!
+                        val st = requireNotNull(surfaceTexture) {
+                            "TemporalProbe received a rendered frame before SurfaceTexture initialization"
+                        }
                         st.updateTexImage()
                         st.getTransformMatrix(texMatrix)
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFbo)
@@ -3683,11 +3722,11 @@ private class TranscodeSession(
                         GLES20.glUniform1i(prSamplerLoc, 0)
                         GLES20.glUniformMatrix4fv(prTexMatLoc, 1, false, texMatrix, 0)
                         drawQuad(prPosLoc, prTexLoc)
-                        pixelBuf!!.clear()
+                        pixelBuf.clear()
                         GLES30.glReadPixels(0, 0, PROBE_SIZE, PROBE_SIZE, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuf)
-                        pixelBuf!!.rewind()
-                        pixelBuf!!.get(rgba!!)
-                        if (detectCuts) probe.push(rgba!!, info.presentationTimeUs) else probe.push(rgba!!)
+                        pixelBuf.rewind()
+                        pixelBuf.get(rgba)
+                        probe.push(rgba, info.presentationTimeUs)
                         decoded++
                     } else {
                         dec.releaseOutputBuffer(outIdx, false)
@@ -3697,7 +3736,8 @@ private class TranscodeSession(
                     idle++
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "TemporalProbe skipped: ${t.javaClass.simpleName} - ${t.message}")
         } finally {
             try { GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0) } catch (_: Throwable) {}
             try { GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0) } catch (_: Throwable) {}
@@ -3727,7 +3767,7 @@ private class TranscodeSession(
     private fun prepareAudio() {
         val track = audioTrackInSource
         if (track < 0) return
-        val format = videoExtractor!!.getTrackFormat(track)
+        val format = requireNotNull(videoExtractor) { "Audio preparation requested before source extractor initialization" }.getTrackFormat(track)
         val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
         val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
             format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
@@ -3767,7 +3807,7 @@ private class TranscodeSession(
     private fun startMuxer(videoOutputFormat: MediaFormat) {
         Log.i(TAG, "encoder output format: $videoOutputFormat")
         if (muxerStarted) throw IllegalStateException("Encoder output format changed twice")
-        val mux = muxer!!
+        val mux = requireNotNull(muxer) { "Muxer output format arrived before output muxer initialization" }
         videoTrackIndex = mux.addTrack(videoOutputFormat)
         val audio = audioSource
         if (audio != null) audioTrackIndex = mux.addTrack(audio.format)
@@ -3797,7 +3837,7 @@ private class TranscodeSession(
     }
 
     private fun finishOutput(): Uri {
-        encoder!!.signalEndOfInputStream()
+        requireNotNull(encoder) { "Output finalization requested before encoder initialization" }.signalEndOfInputStream()
         drainVideoEncoder(true)
         val inputKeyFrameRate = fpsKeyOrNeg(inputVideoFormat)
         val encodedSpanUs = if (
@@ -3836,7 +3876,7 @@ private class TranscodeSession(
         if (!muxerStarted) throw IllegalStateException("No video frames were encoded")
         writeAudioUpTo(Long.MAX_VALUE)
 
-        val mux = muxer!!
+        val mux = requireNotNull(muxer) { "Muxer lifecycle invariant violated: muxer is unavailable" }
         mux.stop()
         muxerStarted = false
         mux.release()
@@ -4063,7 +4103,7 @@ private class TranscodeSession(
                 if (data != null && encoderInfo.size > 0 && muxerStarted) {
                     data.position(encoderInfo.offset)
                     data.limit(encoderInfo.offset + encoderInfo.size)
-                    muxer!!.writeSampleData(videoTrackIndex, data, encoderInfo)
+                    requireNotNull(muxer) { "Encoded video sample arrived before muxer initialization" }.writeSampleData(videoTrackIndex, data, encoderInfo)
                     encodedVideoFrames++
                     if (firstEncodedPtsUs == Long.MIN_VALUE) firstEncodedPtsUs = encoderInfo.presentationTimeUs
                     lastEncodedPtsUs = encoderInfo.presentationTimeUs
@@ -4099,7 +4139,7 @@ private class TranscodeSession(
         if (!EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
             throw RuntimeException("No suitable EGL ES3 config")
         }
-        val config = configs[0]!!
+        val config = requireNotNull(configs[0]) { "EGL returned a positive config count but no config object" }
         eglConfig = config
 
         val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
@@ -4124,7 +4164,7 @@ private class TranscodeSession(
 
     private fun attachEncoderEglSurface() {
         val display = eglDisplay
-        val config = eglConfig!!
+        val config = requireNotNull(eglConfig) { "Encoder EGL surface requested before EGL config initialization" }
         val ctx = eglContext
         val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
         val surface = EGL14.eglCreateWindowSurface(display, config, encoderInputSurface, surfaceAttribs, 0)
@@ -4392,13 +4432,12 @@ private class TranscodeSession(
                 AliasPass("preTemporal0", listOf(preTempSrc, "ping1"), "ping0"),
                 AliasPass("preTemporal1", listOf(preTempSrc, "ping0"), "ping1")
             )
-            temporalSeeds + legacyPasses.filter {
-                it.id !in setOf("cvt", "wienerH", "wienerV", "post0")
-            }.map { pass ->
-                pass.copy(reads = pass.reads.map { if (it == "G0" || it == "G0W") "ping0" else it })
-            } + if (options.phase1b.finalAcutance) {
-                listOf(AliasPass("finalAcutance", listOf("work"), "acutOut"))
-            } else emptyList()
+            buildPreGradeTemporalPasses(
+                legacyPasses = legacyPasses,
+                temporalSeeds = temporalSeeds,
+                useWiener = useWiener,
+                finalAcutance = options.phase1b.finalAcutance
+            )
         } else {
             legacyPasses + if (options.phase1b.finalAcutance) {
                 listOf(AliasPass("finalAcutance", listOf("ping1", "ping0"), "acutOut"))
@@ -4449,7 +4488,7 @@ private class TranscodeSession(
         ay: Int,
         useLimit: Boolean
     ) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         pool.beginWrite(dstName)
         GLES20.glUseProgram(wienerProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -4468,7 +4507,7 @@ private class TranscodeSession(
     }
 
     private fun runReducePass(srcName: String, dstName: String, ax: Int, ay: Int) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         pool.beginWrite(dstName)
         GLES20.glUseProgram(pyrReduceProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -4479,7 +4518,7 @@ private class TranscodeSession(
     }
 
     private fun runLaplacianPass(fineName: String, coarseName: String, dstName: String) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         pool.beginWrite(dstName)
         GLES20.glUseProgram(pyrLapProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -4497,7 +4536,7 @@ private class TranscodeSession(
     }
 
     private fun runPreSdrTo(dstName: String, blendWithHold: Boolean) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         pool.beginWrite(dstName)
         GLES20.glUseProgram(preSdrProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -4536,7 +4575,7 @@ private class TranscodeSession(
 
 
     private fun runGuidedContrastPasses(sourceName: String) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         val radii = quarterRadii(outWidth, outHeight)
         pool.beginWrite("bfSrc")
         GLES20.glUseProgram(bfInitProgram)
@@ -4583,7 +4622,7 @@ private class TranscodeSession(
     }
 
     private fun drawFinalAcutance(srcName: String) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         pool.beginWrite("acutOut")
         GLES20.glUseProgram(finalAcutanceProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -4595,7 +4634,7 @@ private class TranscodeSession(
     }
 
     private fun drawColorPass(blendWithHold: Boolean, temporalStep: TemporalState.Step) {
-        val pool = fboPool!!
+        val pool = requireNotNull(fboPool) { "V4 color pass invoked before FBO pool initialization" }
         val currPingName = if (pingIdx == 0) "ping0" else "ping1"
         val prevPingName = if (pingIdx == 0) "ping1" else "ping0"
         val preGradeTemporal = options.phase1b.preGradeTemporal
@@ -5007,8 +5046,8 @@ private class TranscodeSession(
     private fun runDecodeLoop() {
         temporalState.reset()
         nextCutIdx = 0
-        val dec = decoder!!
-        val extractor = videoExtractor!!
+        val dec = requireNotNull(decoder) { "Video decode loop started before decoder initialization" }
+        val extractor = requireNotNull(videoExtractor) { "Video decode loop started before extractor initialization" }
         val info = MediaCodec.BufferInfo()
         var inputDone = false
         var outputDone = false
@@ -5018,7 +5057,9 @@ private class TranscodeSession(
             if (!inputDone) {
                 val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
                 if (inIdx >= 0) {
-                    val inBuf = dec.getInputBuffer(inIdx)!!
+                    val inBuf = requireNotNull(dec.getInputBuffer(inIdx)) {
+                        "Video decoder returned a null input buffer for index=$inIdx"
+                    }
                     val size = extractor.readSampleData(inBuf, 0)
                     if (size < 0) {
                         dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -5071,7 +5112,7 @@ private class TranscodeSession(
                         frameSignal.drainPermits()
                         dec.releaseOutputBuffer(outIdx, true)
                         awaitFrame()
-                        val st = surfaceTexture!!
+                        val st = requireNotNull(surfaceTexture) { "Decoded frame arrived before SurfaceTexture initialization" }
                         st.updateTexImage()
                         st.getTransformMatrix(texMatrix)
                         updateUvBounds()
@@ -5122,7 +5163,7 @@ private class TranscodeSession(
 
     private fun handleGridDecodedFrame(decoderPtsUs: Long, gridNs: Long) {
         awaitFrame()
-        val st = surfaceTexture!!
+        val st = requireNotNull(surfaceTexture) { "Decoded frame arrived before SurfaceTexture initialization" }
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
@@ -5144,7 +5185,7 @@ private class TranscodeSession(
 
     private fun handleDecodedFrame(decoderPtsUs: Long) {
         awaitFrame()
-        val st = surfaceTexture!!
+        val st = requireNotNull(surfaceTexture) { "Decoded frame arrived before SurfaceTexture initialization" }
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
