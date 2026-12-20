@@ -1061,7 +1061,7 @@ float flatnessOf(float sigma, float T, float lo, float hi) {
 }
 
 float deadZoneWeight(float mag, float T, float flatK) {
-    float teff = T * flatK + K_EPS;
+    float teff = T * max(flatK, 0.25) + K_EPS;
     return smoothstep(0.9 * teff, 2.4 * teff, mag);
 }
 
@@ -3423,11 +3423,10 @@ private class TranscodeSession(
             } else if (outIdx >= 0) {
                 idleLoops = 0
                 val validFrame = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
-                val grid = frameGrid2to1
                 val framePtsUs = resolveFramePtsUs(info.presentationTimeUs, 0L)
-                val gridOut = if (grid != null) grid.map(framePtsUs) else null
+                val grid = frameGrid2to1
                 if (validFrame && grid != null) {
-                    val mapped = gridOut!!
+                    val gridOut = grid.map(framePtsUs)
                     if (useDropBlend) {
                         frameSignal.drainPermits()
                         dec.releaseOutputBuffer(outIdx, true)
@@ -3445,19 +3444,19 @@ private class TranscodeSession(
                                 timeBaseUs = frameUs
                                 audioSource?.skipBefore(frameUs)
                             }
-                            if (!mapped.keep) {
+                            if (!gridOut.keep) {
                                 captureHoldFrame()
                             } else {
-                                emitFrame(mapped.outPtsUs * 1_000L, blendWithHold = holdValid, sourcePtsUs = frameUs)
+                                emitFrame(gridOut.outPtsUs * 1_000L, blendWithHold = holdValid, sourcePtsUs = frameUs)
                                 holdValid = false
                                 emittedFrames++
                                 reportProgress(frameUs)
                             }
                         }
-                    } else if (mapped.keep) {
+                    } else if (gridOut.keep) {
                         frameSignal.drainPermits()
                         dec.releaseOutputBuffer(outIdx, true)
-                        handleGridDecodedFrame(framePtsUs, mapped.outPtsUs * 1_000L)
+                        handleGridDecodedFrame(framePtsUs, gridOut.outPtsUs * 1_000L)
                     } else {
                         dec.releaseOutputBuffer(outIdx, false)
                     }
