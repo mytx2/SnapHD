@@ -2206,6 +2206,8 @@ private class TranscodeSession(
             resolveAdaptiveFps()
             prepareAudio()
             createOutput()
+            Log.i(TAG, "phase1b=${options.phase1b.toJson()}")
+            requestedMaxBFrames = options.phase1b.maxBFrames
             createEncoder()
             attachEncoderEglSurface()
             setupGlProgramsAndPool()
