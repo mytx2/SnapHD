@@ -77,12 +77,11 @@ internal object EncoderPolicy {
     fun resolveMaxBFrames(requested: Int, profile: Int, isHevc: Boolean): Int? {
         if (requested !in 0..1) return null
         if (requested == 0) return 0
-        val c = MediaCodecInfo.CodecProfileLevel
         val supported = if (isHevc) {
-            profile == c.HEVCProfileMain || profile == c.HEVCProfileMain10 ||
-                profile == c.HEVCProfileMain10HDR10 || profile == c.HEVCProfileMain10HDR10Plus
+            profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain || profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 || profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
         } else {
-            profile == c.AVCProfileMain || profile == c.AVCProfileHigh
+            profile == MediaCodecInfo.CodecProfileLevel.AVCProfileMain || profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
         }
         return if (supported) 1 else null
     }
