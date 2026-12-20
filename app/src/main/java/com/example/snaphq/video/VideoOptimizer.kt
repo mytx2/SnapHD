@@ -427,14 +427,7 @@ private class FboPool(private val plan: V8FboAliasPlan) {
                 GLES30.GL_TEXTURE_2D, tex[s], 0
             )
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-                Log.w("SnapHD-v8", "FBO fell back to RGBA8 for ${w}x${h}")
-                GLES30.glTexImage2D(
-                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
-                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
-                )
-                if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-                    throw RuntimeException("FBO incomplete for ${w}x${h}")
-                }
+                throw RuntimeException("RGBA16F FBO incomplete for ${w}x${h}")
             }
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -542,7 +535,7 @@ vec3 pqToLinear709(vec3 e) {
     vec3 num = max(p - vec3(c1), vec3(0.0));
     vec3 den = max(vec3(c2) - c3 * p, vec3(1e-5));
     vec3 nits = 10000.0 * pow(num / den, vec3(1.0 / m1));
-    return max(BT2020_TO_709 * (nits / 203.0), vec3(0.0));
+    return BT2020_TO_709 * (nits / 203.0);
 }
 
 vec3 hlgToLinear709(vec3 e) {
@@ -639,9 +632,13 @@ void main() {
 
         vec3 o = hdr * (Y / L);
         o = mix(o, vec3(Y), 0.20 * w * w);
+        float ySafe = max(Y, 0.0);
         float mx = max(o.r, max(o.g, o.b));
-        float t = clamp((1.0 - Y) / max(mx - Y, 1e-5), 0.0, 1.0);
-        outLin = mix(vec3(Y), o, t);
+        float mn = min(o.r, min(o.g, o.b));
+        float tHi = (mx > ySafe) ? (1.0 - ySafe) / max(mx - ySafe, 1e-5) : 1.0;
+        float tLo = (mn < 0.0) ? ySafe / max(ySafe - mn, 1e-5) : 1.0;
+        float t = clamp(min(tHi, tLo), 0.0, 1.0);
+        outLin = mix(vec3(ySafe), o, t);
     }
 
     outLin = clamp(outLin, 0.0, 1.0);
@@ -1184,7 +1181,7 @@ float hueCap(float h) {
 }
 
 bool inGamut(vec3 c) {
-    return all(greaterThanEqual(c, vec3(-0.0005))) && all(lessThanEqual(c, vec3(0.985)));
+    return all(greaterThanEqual(c, vec3(-0.0005))) && all(lessThanEqual(c, vec3(1.0005)));
 }
 
 vec3 gamutClipOKLab(vec3 lab) {
@@ -1247,8 +1244,8 @@ void main() {
     float Lg = adaptiveLumaGrade(L, Lb, lumaFine, sigma, thresholdMag, L);
     float ratio = clamp(gamToLin(Lg) / max(Y, 1.0e-4), 0.5, 3.0);
 
-    vec3 mnN = min(c0, min(min(sR, sL), min(sD, sU))) * ratio;
-    vec3 mxN = max(c0, max(max(sR, sL), max(sD, sU))) * ratio;
+    vec3 mnN = min(min(sR, sL), min(sD, sU)) * ratio;
+    vec3 mxN = max(max(sR, sL), max(sD, sU)) * ratio;
     vec3 rgbG  = clamp(c0 * ratio, max(mnN - RING_ROOM, vec3(0.0)), mxN + RING_ROOM);
     vec3 baseG = base * ratio;
 
