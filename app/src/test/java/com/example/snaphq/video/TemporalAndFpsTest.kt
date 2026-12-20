@@ -11,8 +11,11 @@ class TemporalAndFpsTest {
         assertTrue(at30.valid)
         assertEquals(0.14f, at30.alpha, 0.015f)
 
-        val retention = listOf(100_000L, 150_000L, 200_000L, 250_000L)
-            .map { 1f - state.step(33_333L + it, "a").alpha }
+        val retention = listOf(100_000L, 150_000L, 200_000L, 250_000L).map { dt ->
+            val probe = TemporalState()
+            probe.step(0L, "a")
+            1f - probe.step(dt, "a").alpha
+        }
         for (i in 1 until retention.size) assertTrue(retention[i] < retention[i - 1])
 
         assertFalse(state.step(600_000L, "a").valid)
