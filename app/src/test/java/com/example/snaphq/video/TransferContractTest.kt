@@ -108,10 +108,11 @@ class TransferContractTest {
     }
 
     @Test fun codecProfileClassifierFailsClosedForUnknownOrMissingProfile() {
-        assertTrue(hasTenBitOrHdrCodecProfile("video/avc", null, null))
-        assertTrue(hasTenBitOrHdrCodecProfile("video/unknown", 1, 8))
+        assertFalse(hasTenBitOrHdrCodecProfile("video/avc", null, null))
+        assertFalse(hasTenBitOrHdrCodecProfile("video/unknown", 1, 8))
         assertTrue(hasTenBitOrHdrCodecProfile("video/dolby-vision", 1, 8))
         assertFalse(isVerifiedEightBitCodecProfile("video/avc", null, null))
+        assertFalse(isVerifiedEightBitCodecProfile("video/unknown", 1, 8))
         assertFalse(isVerifiedEightBitCodecProfile("video/av01", 1, null))
     }
 }
