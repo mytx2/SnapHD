@@ -47,6 +47,9 @@ import kotlin.math.roundToInt
 import com.example.snaphq.video.ConfigureLadder
 import com.example.snaphq.video.EncoderPolicy
 import com.example.snaphq.video.LevelSelector
+import com.example.snaphq.video.FpsEstimator
+import com.example.snaphq.video.Phase1BFlags
+import com.example.snaphq.video.TemporalState
 
 enum class ColorPreset {
     NATURAL,
@@ -54,7 +57,8 @@ enum class ColorPreset {
 }
 
 data class OptimizeOptions(
-    val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID
+    val colorPreset: ColorPreset = ColorPreset.SNAPHD_VIVID,
+    val phase1b: Phase1BFlags = Phase1BFlags()
 )
 
 object VideoOptimizer {
@@ -2104,6 +2108,7 @@ private class TranscodeSession(
     private var fboPool: FboPool? = null
     private var pingIdx = 0
     private var hasPrevFrame = false
+    private val temporalState = TemporalState()
 
     private var prPosLoc = 0
     private var prTexLoc = 0
