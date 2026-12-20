@@ -187,6 +187,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         val preset = currentPreset()
+        Log.i("SnapHD", "Start kind=${if (uris.all(::isImageUri)) "image" else "video"} preset=$preset useV4=${isV4ModeEnabled()}")
         val useV4 = isV4ModeEnabled() && preset == ColorPreset.SNAPHD_VIVID
         val videoFlags = if (useV4) Phase1BFlags.PILOT_V4 else Phase1BFlags.LEGACY
         val videoOptions = OptimizeOptions(

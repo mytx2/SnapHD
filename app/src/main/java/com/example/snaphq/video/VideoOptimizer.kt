@@ -64,6 +64,7 @@ import com.example.snaphq.video.floorTo8
 import com.example.snaphq.video.nominalSourceFps
 import com.example.snaphq.video.ColorModelMath
 import com.example.snaphq.video.VideoSceneProfile
+import com.example.snaphq.video.VideoProfileAnalyzer
 
 enum class ColorPreset {
     NATURAL,
@@ -2978,11 +2979,11 @@ private class StereoAacTranscoder(
 private class TranscodeSession(
     private val context: Context,
     private val sourceUri: Uri,
-    private val options: OptimizeOptions,
+    private var options: OptimizeOptions,
     private val onProgress: (Int) -> Unit
 ) {
-    private val profile = options.sceneProfile
-    private val resolvedSigmaN = ColorModelMath.resolveSigmaN(
+    private val profile: VideoSceneProfile? get() = options.sceneProfile
+    private val resolvedSigmaN: Float get() = ColorModelMath.resolveSigmaN(
         profileSigmaN = profile?.sigmaN,
         isValid = profile != null && profile.okFrames > 0
     )
@@ -3239,12 +3240,45 @@ private class TranscodeSession(
             setupEglContextOnly()
             setupDecoderSurface()
             createDecoder()
+            var profileFallbackReason: String? = null
+            if (options.sceneProfile == null &&
+                (options.phase1b.textureConfidenceV2 || options.phase1b.finalAcutance)
+            ) {
+                when {
+                    hdrType > 0 -> profileFallbackReason = "hdr_unmapped"
+                    (sourceStandard != null && sourceStandard != MediaFormat.COLOR_STANDARD_BT709) ||
+                        (sourceTransfer != null && sourceTransfer != MediaFormat.COLOR_TRANSFER_SDR_VIDEO) ->
+                        profileFallbackReason = "sdr_not_rec709"
+                    else -> {
+                        val sampledProfile = try {
+                            sampleVideoSceneProfile()
+                        } catch (t: Throwable) {
+                            Log.w("SnapHD", "VideoProfileAnalyzer skipped: ${t.javaClass.simpleName} - ${t.message}")
+                            null
+                        }
+                        if (sampledProfile != null && sampledProfile.okFrames > 0) {
+                            options = options.copy(sceneProfile = sampledProfile)
+                        } else {
+                            profileFallbackReason = "no_valid_frames"
+                        }
+                    }
+                }
+            } else if (options.sceneProfile == null) {
+                profileFallbackReason = "not_requested"
+            }
+            val activeProfile = options.sceneProfile
+            val profileDims = profileDimensions()
+            val profileSource = if (activeProfile != null && activeProfile.okFrames > 0) "profile" else "fallback"
+            val reasonSuffix = if (profileSource == "fallback") " reason=${profileFallbackReason ?: "invalid_supplied_profile"}" else ""
+            Log.i(
+                "SnapHD",
+                "VideoProfile sigmaN=$resolvedSigmaN okFrames=${activeProfile?.okFrames ?: 0} resolution=${profileDims.first}x${profileDims.second} source=$profileSource$reasonSuffix"
+            )
             if (options.phase1b.statsControllerV2) runTemporalProbe()
             resolveAdaptiveFps()
             prepareAudio()
             createOutput()
             Log.i(TAG, "phase1b=${options.phase1b.toJson()}")
-            Log.i(TAG, "sigmaN=$resolvedSigmaN source=${if (profile != null && profile.okFrames > 0) "profile" else "fallback"}")
             requestedMaxBFrames = options.phase1b.maxBFrames
             createEncoder()
             attachEncoderEglSurface()
@@ -3376,48 +3410,221 @@ private class TranscodeSession(
         }
     }
 
+    private fun profileDimensions(): Pair<Int, Int> {
+        val maxSide = maxOf(outWidth, outHeight).coerceAtLeast(1)
+        val scale = minOf(1.0, 160.0 / maxSide.toDouble())
+        return maxOf(1, (outWidth * scale).roundToInt()) to
+            maxOf(1, (outHeight * scale).roundToInt())
+    }
+
+    private fun sampleVideoSceneProfile(): VideoSceneProfile? {
+        val dec = decoder ?: return null
+        val ex = videoExtractor ?: return null
+        if (hdrType > 0 || durationUs <= 0L) return null
+
+        val (profW, profH) = profileDimensions()
+        val program = GlUtil.createProgram(COLOR_VERTEX_SHADER, PRE_SDR_FRAGMENT_SHADER)
+        var tex = 0
+        var fbo = 0
+        val frames = ArrayList<ByteArray>(12)
+        val sampledPts = HashSet<Long>()
+        val pixelBuffer = ByteBuffer.allocateDirect(profW * profH * 4).order(ByteOrder.nativeOrder())
+        val texMat = FloatArray(16)
+        val info = MediaCodec.BufferInfo()
+        try {
+            val texArr = IntArray(1)
+            GLES20.glGenTextures(1, texArr, 0)
+            tex = texArr[0]
+            check(tex != 0) { "Video profile texture allocation failed" }
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, profW, profH, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+            )
+            val fboArr = IntArray(1)
+            GLES30.glGenFramebuffers(1, fboArr, 0)
+            fbo = fboArr[0]
+            check(fbo != 0) { "Video profile framebuffer allocation failed" }
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, tex, 0
+            )
+            check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                "Video profile framebuffer incomplete"
+            }
+
+            val aPos = GLES20.glGetAttribLocation(program, "aPosition")
+            val aTex = GLES20.glGetAttribLocation(program, "aTextureCoord")
+            val uMvp = GLES20.glGetUniformLocation(program, "uMvpMatrix")
+            val uTexMat = GLES20.glGetUniformLocation(program, "uTexMatrix")
+            val uSampler = GLES20.glGetUniformLocation(program, "sTexture")
+            val uHold = GLES20.glGetUniformLocation(program, "uHoldTex")
+            val uHdr = GLES20.glGetUniformLocation(program, "uHdrType")
+            val uBlend = GLES20.glGetUniformLocation(program, "uUseBlend")
+            val uTau = GLES20.glGetUniformLocation(program, "uBlendTau")
+            val uTexel = GLES20.glGetUniformLocation(program, "uTexelSize")
+            val uDown = GLES20.glGetUniformLocation(program, "uDownRatio")
+            val uUvMin = GLES20.glGetUniformLocation(program, "uUvMin")
+            val uUvMax = GLES20.glGetUniformLocation(program, "uUvMax")
+            val uOutGamma = GLES20.glGetUniformLocation(program, "uOutGamma")
+            GLES20.glUseProgram(program)
+            GLES20.glUniformMatrix4fv(uMvp, 1, false, mvpMatrix, 0)
+            GLES20.glUniform1i(uSampler, 0)
+            GLES20.glUniform1i(uHold, 1)
+            GLES20.glUniform1i(uHdr, 0)
+            GLES20.glUniform1i(uBlend, 0)
+            GLES20.glUniform2f(uTau, 0.01f, 0.03f)
+            GLES20.glUniform2f(uTexel, 1f / profW.toFloat(), 1f / profH.toFloat())
+            GLES20.glUniform1f(uDown, 1f)
+            GLES20.glUniform2f(uUvMin, 0f, 0f)
+            GLES20.glUniform2f(uUvMax, 1f, 1f)
+            GLES20.glUniform1i(uOutGamma, 1)
+
+            val st = surfaceTexture ?: return null
+            val targetCount = 12
+            for (sampleIndex in 0 until targetCount) {
+                val targetUs = (durationUs * (sampleIndex + 0.5) / targetCount.toDouble()).toLong()
+                dec.flush()
+                ex.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                frameSignal.drainPermits()
+                var inputDone = false
+                var foundFrame = false
+                var attempts = 0
+                while (!foundFrame && attempts < 40) {
+                    attempts++
+                    if (!inputDone) {
+                        val inIdx = dec.dequeueInputBuffer(2_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = dec.getInputBuffer(inIdx)
+                                ?: throw IllegalStateException("Profile decoder input buffer unavailable")
+                            val size = ex.readSampleData(inBuf, 0)
+                            if (size < 0) {
+                                dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                dec.queueInputBuffer(inIdx, 0, size, ex.sampleTime, 0)
+                                ex.advance()
+                            }
+                        }
+                    }
+                    val outIdx = dec.dequeueOutputBuffer(info, 2_000L)
+                    when {
+                        outIdx >= 0 -> {
+                            val render = info.size > 0 &&
+                                (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                            if (render) {
+                                dec.releaseOutputBuffer(outIdx, true)
+                                if (!frameSignal.tryAcquire(2L, TimeUnit.SECONDS)) {
+                                    throw IllegalStateException("Timed out waiting for profile frame")
+                                }
+                                st.updateTexImage()
+                                st.getTransformMatrix(texMat)
+                                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+                                GLES30.glViewport(0, 0, profW, profH)
+                                GLES20.glUseProgram(program)
+                                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+                                GLES20.glUniformMatrix4fv(uTexMat, 1, false, texMat, 0)
+                                drawQuad(aPos, aTex)
+                                pixelBuffer.clear()
+                                GLES30.glReadPixels(
+                                    0, 0, profW, profH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuffer
+                                )
+                                pixelBuffer.rewind()
+                                if (sampledPts.add(info.presentationTimeUs)) {
+                                    val rgba = ByteArray(profW * profH * 4)
+                                    pixelBuffer.get(rgba)
+                                    frames.add(rgba)
+                                }
+                                foundFrame = true
+                            } else {
+                                dec.releaseOutputBuffer(outIdx, false)
+                            }
+                        }
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    }
+                }
+            }
+            if (frames.size < 3) return null
+            return VideoProfileAnalyzer.analyze(
+                frames = frames,
+                profW = profW,
+                profH = profH,
+                pBitsP75 = streamStats?.pBitsP75 ?: 0.0,
+                outWidth = outWidth,
+                outHeight = outHeight,
+                hdrType = 0,
+                targetFrames = 12
+            )
+        } finally {
+            try { GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0) } catch (_: Throwable) {}
+            try { GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0) } catch (_: Throwable) {}
+            if (fbo != 0) try { GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0) } catch (_: Throwable) {}
+            if (tex != 0) try { GLES20.glDeleteTextures(1, intArrayOf(tex), 0) } catch (_: Throwable) {}
+            try { GLES20.glDeleteProgram(program) } catch (_: Throwable) {}
+            try {
+                dec.flush()
+                ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                temporalState.reset()
+                hasPrevFrame = false
+                pingIdx = 0
+                frameSignal.drainPermits()
+            } catch (_: Throwable) {}
+        }
+    }
+
     private fun runTemporalProbe(): TemporalProbe.Result {
         val detectCuts = options.phase1b.statsControllerV2
         val probe = TemporalProbe(PROBE_SIZE, detectCuts = detectCuts)
         val dec = decoder ?: return probe.result()
         val ex = videoExtractor ?: return probe.result()
-
-        val prog = GlUtil.createProgram(SCREEN_VERTEX_SHADER, TEMPORAL_PROBE_SHADER)
-        probeProgram = prog
-        prPosLoc = GLES20.glGetAttribLocation(prog, "aPosition")
-        prTexLoc = GLES20.glGetAttribLocation(prog, "aTextureCoord")
-        prSamplerLoc = GLES20.glGetUniformLocation(prog, "uTex")
-        prTexMatLoc = GLES20.glGetUniformLocation(prog, "uTexMatrix")
-
-        val fboArr = IntArray(1)
-        val texArr = IntArray(1)
-        GLES30.glGenTextures(1, texArr, 0)
-        probeTex = texArr[0]
-        GLES30.glBindTexture(GLES20.GL_TEXTURE_2D, probeTex)
-        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, PROBE_SIZE, PROBE_SIZE, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
-        )
-        GLES30.glGenFramebuffers(1, fboArr, 0)
-        probeFbo = fboArr[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFbo)
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D, probeTex, 0
-        )
-
-        val pixelBuf = ByteBuffer.allocateDirect(PROBE_SIZE * PROBE_SIZE * 4).order(ByteOrder.nativeOrder())
-        val rgba = ByteArray(PROBE_SIZE * PROBE_SIZE * 4)
         val info = MediaCodec.BufferInfo()
+        var pixelBuf: ByteBuffer? = null
+        var rgba: ByteArray? = null
         var decoded = 0
         var inputDone = false
         var idle = 0
 
         try {
+            val prog = GlUtil.createProgram(SCREEN_VERTEX_SHADER, TEMPORAL_PROBE_SHADER)
+            probeProgram = prog
+            prPosLoc = GLES20.glGetAttribLocation(prog, "aPosition")
+            prTexLoc = GLES20.glGetAttribLocation(prog, "aTextureCoord")
+            prSamplerLoc = GLES20.glGetUniformLocation(prog, "uTex")
+            prTexMatLoc = GLES20.glGetUniformLocation(prog, "uTexMatrix")
+
+            val texArr = IntArray(1)
+            GLES30.glGenTextures(1, texArr, 0)
+            probeTex = texArr[0]
+            if (probeTex != 0) {
+                GLES30.glBindTexture(GLES20.GL_TEXTURE_2D, probeTex)
+                GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+                GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+                GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, PROBE_SIZE, PROBE_SIZE, 0,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+                )
+            }
+            val fboArr = IntArray(1)
+            GLES30.glGenFramebuffers(1, fboArr, 0)
+            probeFbo = fboArr[0]
+            if (probeFbo != 0) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFbo)
+                GLES30.glFramebufferTexture2D(
+                    GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, probeTex, 0
+                )
+            }
+
+            pixelBuf = ByteBuffer.allocateDirect(PROBE_SIZE * PROBE_SIZE * 4).order(ByteOrder.nativeOrder())
+            rgba = ByteArray(PROBE_SIZE * PROBE_SIZE * 4)
             if (durationUs > 3_000_000L) {
                 ex.seekTo(durationUs / 3L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
@@ -3447,7 +3654,6 @@ private class TranscodeSession(
                         val st = surfaceTexture!!
                         st.updateTexImage()
                         st.getTransformMatrix(texMatrix)
-
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFbo)
                         GLES30.glViewport(0, 0, PROBE_SIZE, PROBE_SIZE)
                         GLES20.glUseProgram(prog)
@@ -3456,12 +3662,11 @@ private class TranscodeSession(
                         GLES20.glUniform1i(prSamplerLoc, 0)
                         GLES20.glUniformMatrix4fv(prTexMatLoc, 1, false, texMatrix, 0)
                         drawQuad(prPosLoc, prTexLoc)
-
-                        pixelBuf.clear()
+                        pixelBuf!!.clear()
                         GLES30.glReadPixels(0, 0, PROBE_SIZE, PROBE_SIZE, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuf)
-                        pixelBuf.rewind()
-                        pixelBuf.get(rgba)
-                        if (detectCuts) probe.push(rgba, info.presentationTimeUs) else probe.push(rgba)
+                        pixelBuf!!.rewind()
+                        pixelBuf!!.get(rgba!!)
+                        if (detectCuts) probe.push(rgba!!, info.presentationTimeUs) else probe.push(rgba!!)
                         decoded++
                     } else {
                         dec.releaseOutputBuffer(outIdx, false)
@@ -3471,13 +3676,22 @@ private class TranscodeSession(
                     idle++
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         } finally {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-            if (probeFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(probeFbo), 0); probeFbo = 0 }
-            if (probeTex != 0) { GLES30.glDeleteTextures(1, intArrayOf(probeTex), 0); probeTex = 0 }
-            if (probeProgram != 0) { GLES20.glDeleteProgram(probeProgram); probeProgram = 0 }
+            try { GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0) } catch (_: Throwable) {}
+            try { GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0) } catch (_: Throwable) {}
+            if (probeFbo != 0) {
+                try { GLES30.glDeleteFramebuffers(1, intArrayOf(probeFbo), 0) } catch (_: Throwable) {}
+                probeFbo = 0
+            }
+            if (probeTex != 0) {
+                try { GLES30.glDeleteTextures(1, intArrayOf(probeTex), 0) } catch (_: Throwable) {}
+                probeTex = 0
+            }
+            if (probeProgram != 0) {
+                try { GLES20.glDeleteProgram(probeProgram) } catch (_: Throwable) {}
+                probeProgram = 0
+            }
             try {
                 dec.flush()
                 ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -3485,7 +3699,7 @@ private class TranscodeSession(
                 hasPrevFrame = false
                 pingIdx = 0
                 frameSignal.drainPermits()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
         confirmedCutPtsUs = if (detectCuts) probe.confirmedCutPtsUs() else emptyList()
