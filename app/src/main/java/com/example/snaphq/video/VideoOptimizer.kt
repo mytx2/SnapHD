@@ -900,7 +900,6 @@ void main() {
 
     vec3 g1CenterRgb = texelFetch(uG1Tex, clamp(g1Coord, ivec2(0), maxG1), 0).rgb;
     float yC = lumaPerc(g1CenterRgb);
-    vec3 okCenter = linearSrgbToOklab(g1CenterRgb);
     float yL = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2(-1,  0), ivec2(0), maxG1), 0).rgb);
     float yR = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2( 1,  0), ivec2(0), maxG1), 0).rgb);
     float yU = lumaPerc(texelFetch(uG1Tex, clamp(g1Coord + ivec2( 0, -1), ivec2(0), maxG1), 0).rgb);
@@ -927,6 +926,7 @@ void main() {
 
     float dPerc;
     if (uThreshSpace != 0) {
+        vec3 okCenter = linearSrgbToOklab(g1CenterRgb);
         vec3 okL = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(-1, 0), ivec2(0), maxG1), 0).rgb);
         vec3 okR = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(1, 0), ivec2(0), maxG1), 0).rgb);
         vec3 okU = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(0, -1), ivec2(0), maxG1), 0).rgb);
