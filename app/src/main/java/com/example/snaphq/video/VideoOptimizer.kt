@@ -44,6 +44,9 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import com.example.snaphq.video.ConfigureLadder
+import com.example.snaphq.video.EncoderPolicy
+import com.example.snaphq.video.LevelSelector
 
 enum class ColorPreset {
     NATURAL,
@@ -2082,6 +2085,7 @@ private class TranscodeSession(
     private var tsMinAlphaLoc = 0
     private var tsGammaLoc = 0
     private var tsValidLoc = 0
+    private var requestedMaxBFrames: Int = 0
 
     private var bPositionLoc = 0
     private var bTexCoordLoc = 0
@@ -2476,8 +2480,7 @@ private class TranscodeSession(
         }
         fun hasProfile(profile: Int): Boolean =
             caps?.profileLevels?.any { it.profile == profile } ?: true
-        fun hasLevel(profile: Int, level: Int): Boolean =
-            caps?.profileLevels?.any { it.profile == profile && it.level >= level } ?: true
+        val advertisedLevels = caps?.profileLevels?.map { it.level }?.toSet()
 
         val requestedBps = caps?.videoCapabilities?.bitrateRange
             ?.let { bitRate.coerceIn(it.lower, it.upper) } ?: bitRate
@@ -2498,12 +2501,6 @@ private class TranscodeSession(
         f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            f.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
-        }
 
         if (advanced) {
             f.setInteger(
@@ -2512,21 +2509,17 @@ private class TranscodeSession(
             )
             if (isHevc) {
                 val profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                val level = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
+                val level = LevelSelector.selectHevcMainTierLevel(outWidth, outHeight, outFps, advertisedLevels)
                 if (hasProfile(profile)) {
                     f.setInteger(MediaFormat.KEY_PROFILE, profile)
-                    if (hasLevel(profile, level)) f.setInteger(MediaFormat.KEY_LEVEL, level)
+                    if (level != null) f.setInteger(MediaFormat.KEY_LEVEL, level)
                 }
             } else {
                 val profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
-                val level = if (outFps >= 60) {
-                    MediaCodecInfo.CodecProfileLevel.AVCLevel42
-                } else {
-                    MediaCodecInfo.CodecProfileLevel.AVCLevel41
-                }
+                val level = LevelSelector.selectAvcLevel(outWidth, outHeight, outFps, advertisedLevels)
                 if (hasProfile(profile)) {
                     f.setInteger(MediaFormat.KEY_PROFILE, profile)
-                    if (hasLevel(profile, level)) f.setInteger(MediaFormat.KEY_LEVEL, level)
+                    if (level != null) f.setInteger(MediaFormat.KEY_LEVEL, level)
                 }
             }
             f.setInteger(MediaFormat.KEY_PRIORITY, 1)
