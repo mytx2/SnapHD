@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioButton
@@ -45,6 +46,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var pickButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
+    private lateinit var v4Toggle: CheckBox
+    private lateinit var v4ToggleNote: TextView
 
     private val presetByRadioId = LinkedHashMap<Int, ColorPreset>()
     private var isProcessing = false
@@ -154,6 +157,17 @@ class MainActivity : ComponentActivity() {
         return presetByRadioId[presetGroup.checkedRadioButtonId] ?: ColorPreset.SNAPHD_VIVID
     }
 
+    private fun isV4ModeEnabled(): Boolean {
+        return v4Toggle.isChecked && currentPreset() == ColorPreset.SNAPHD_VIVID
+    }
+
+    private fun refreshV4Availability() {
+        val vividSelected = currentPreset() == ColorPreset.SNAPHD_VIVID
+        v4Toggle.isEnabled = !isProcessing && vividSelected
+        v4Toggle.alpha = if (!isProcessing && vividSelected) 1f else 0.45f
+        v4ToggleNote.alpha = if (vividSelected) 1f else 0.45f
+    }
+
     private fun isImageUri(uri: Uri): Boolean {
         val mime = contentResolver.getType(uri)?.lowercase(Locale.ROOT)
         if (mime != null) {
@@ -172,7 +186,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         val preset = currentPreset()
-        val videoOptions = OptimizeOptions(colorPreset = preset)
+        val useV4 = isV4ModeEnabled() && preset == ColorPreset.SNAPHD_VIVID
+        val videoFlags = if (useV4) Phase1BFlags.PILOT_V4 else Phase1BFlags.LEGACY
+        val videoOptions = OptimizeOptions(
+            colorPreset = preset,
+            phase1b = videoFlags
+        )
         val total = uris.size
         setBusy(true)
         progressBar.progress = 0
@@ -197,6 +216,7 @@ class MainActivity : ComponentActivity() {
                             context = applicationContext,
                             sourceUri = uri,
                             preset = preset,
+                            photoParityV2 = useV4 && preset == ColorPreset.SNAPHD_VIVID,
                             onProgress = { percent ->
                                 updateProgressUi(currentNum, total, percent)
                             }
@@ -323,6 +343,7 @@ class MainActivity : ComponentActivity() {
             child.isEnabled = idle
             child.alpha = if (idle) 1f else 0.5f
         }
+        refreshV4Availability()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
@@ -378,7 +399,32 @@ class MainActivity : ComponentActivity() {
             if (preset == ColorPreset.SNAPHD_VIVID) defaultPresetId = radio.id
         }
         presetGroup.check(defaultPresetId)
-        content.addView(card("نمط الألوان", presetGroup), matchWrap(0, 0, 0, dp(14)))
+
+        v4Toggle = CheckBox(this).apply {
+            text = "معالجة V4 المتقدمة (مقارنة A/B)"
+            isChecked = true
+            textDirection = View.TEXT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setTextColor(COLOR_TEXT)
+            textSize = 14f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            buttonTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(COLOR_ACCENT, COLOR_TEXT_DIM)
+            )
+            setOnCheckedChangeListener { _, _ -> refreshV4Availability() }
+        }
+        v4ToggleNote = TextView(this).apply {
+            text = "مفعّل افتراضياً على SnapHD الذكي؛ أوقفه لتجربة Legacy على نفس الملف."
+            setTextColor(COLOR_TEXT_DIM)
+            textSize = 11f
+            setPadding(dp(8), 0, dp(8), dp(6))
+        }
+        presetGroup.setOnCheckedChangeListener { _, _ -> refreshV4Availability() }
+        content.addView(
+            card("نمط الألوان", presetGroup, v4Toggle, v4ToggleNote),
+            matchWrap(0, 0, 0, dp(14))
+        )
 
         pickButton = Button(this).apply {
             text = "اختيار فيديو أو صورة من المعرض"
