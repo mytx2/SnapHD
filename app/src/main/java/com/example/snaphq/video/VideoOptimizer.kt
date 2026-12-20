@@ -2791,7 +2791,7 @@ private class StereoAacTranscoder(
                     val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
                     if (inIdx >= 0) {
                         val inBuf = requireNotNull(dec.getInputBuffer(inIdx)) {
-                            "TemporalProbe decoder returned a null input buffer for index=$inIdx"
+                            "Audio decoder returned a null input buffer for index=$inIdx"
                         }
                         val size = extractor.readSampleData(inBuf, 0)
                         if (size < 0) {
