@@ -2482,7 +2482,6 @@ private class TranscodeSession(
         }
         fun hasProfile(profile: Int): Boolean =
             caps?.profileLevels?.any { it.profile == profile } ?: true
-        val advertisedLevels = caps?.profileLevels?.map { it.level }?.toSet()
 
         val requestedBps = caps?.videoCapabilities?.bitrateRange
             ?.let { bitRate.coerceIn(it.lower, it.upper) } ?: bitRate
@@ -2511,6 +2510,7 @@ private class TranscodeSession(
             )
             if (isHevc) {
                 val profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                val advertisedLevels = caps?.profileLevels?.filter { it.profile == profile }?.map { it.level }?.toSet()
                 val level = LevelSelector.selectHevcMainTierLevel(outWidth, outHeight, outFps, advertisedLevels)
                 if (hasProfile(profile)) {
                     f.setInteger(MediaFormat.KEY_PROFILE, profile)
@@ -2518,6 +2518,7 @@ private class TranscodeSession(
                 }
             } else {
                 val profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                val advertisedLevels = caps?.profileLevels?.filter { it.profile == profile }?.map { it.level }?.toSet()
                 val level = LevelSelector.selectAvcLevel(outWidth, outHeight, outFps, advertisedLevels)
                 if (hasProfile(profile)) {
                     f.setInteger(MediaFormat.KEY_PROFILE, profile)
