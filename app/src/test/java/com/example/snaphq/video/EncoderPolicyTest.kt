@@ -5,10 +5,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EncoderPolicyTest {
-    private val c = MediaCodecInfo.CodecProfileLevel
-
     @Test fun avcLevelSelectionAndDimensionLimits() {
-        assertEquals(c.AVCLevel4, LevelSelector.selectAvcLevel(1080, 1920, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, LevelSelector.selectAvcLevel(1080, 1920, 30, null))
         assertEquals(c.AVCLevel42, LevelSelector.selectAvcLevel(1080, 1920, 60, null))
         assertEquals(c.AVCLevel5, LevelSelector.selectAvcLevel(1080, 2400, 30, null))
         assertEquals(c.AVCLevel51, LevelSelector.selectAvcLevel(1080, 2400, 60, null))
