@@ -57,7 +57,7 @@ class Phase1BMathTest {
 
     @Test fun phase1bDefaultsSerializeExactly() {
         assertEquals(
-            """{"wiener7Tap":true,"motionBlur":true,"chromaSmooth":true,"eoCurvature":true,"r1Gain":true,"toneMode":0,"toneLiftLambda":0.25,"threshSpace":0,"maxBFrames":0,"transferContractV2":false,"transportPolicyV2":false,"disableWienerMeanBlur":false}""",
+            """{"wiener7Tap":true,"motionBlur":true,"chromaSmooth":true,"eoCurvature":true,"r1Gain":true,"toneMode":0,"toneLiftLambda":0.25,"threshSpace":0,"maxBFrames":0,"transferContractV2":false,"transportPolicyV2":false,"disableWienerMeanBlur":false,"appearanceMode":0,"toneStrength":1.0}""",
             Phase1BFlags().toJson()
         )
     }
