@@ -7,41 +7,41 @@ import org.junit.Test
 class EncoderPolicyTest {
     @Test fun avcLevelSelectionAndDimensionLimits() {
         assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, LevelSelector.selectAvcLevel(1080, 1920, 30, null))
-        assertEquals(c.AVCLevel42, LevelSelector.selectAvcLevel(1080, 1920, 60, null))
-        assertEquals(c.AVCLevel5, LevelSelector.selectAvcLevel(1080, 2400, 30, null))
-        assertEquals(c.AVCLevel51, LevelSelector.selectAvcLevel(1080, 2400, 60, null))
-        assertEquals(c.AVCLevel51, LevelSelector.selectAvcLevel(3840, 2160, 30, null))
-        assertEquals(c.AVCLevel31, LevelSelector.selectAvcLevel(2048, 16, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel42, LevelSelector.selectAvcLevel(1080, 1920, 60, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel5, LevelSelector.selectAvcLevel(1080, 2400, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel51, LevelSelector.selectAvcLevel(1080, 2400, 60, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel51, LevelSelector.selectAvcLevel(3840, 2160, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel31, LevelSelector.selectAvcLevel(2048, 16, 30, null))
         assertNull(LevelSelector.selectAvcLevel(16384, 16384, 120, null))
     }
 
     @Test fun hevcMainTierSelectionAndExactAdvertisedLevel() {
-        assertEquals(c.HEVCMainTierLevel4, LevelSelector.selectHevcMainTierLevel(1080, 1920, 30, null))
-        assertEquals(c.HEVCMainTierLevel41, LevelSelector.selectHevcMainTierLevel(1080, 1920, 60, null))
-        assertEquals(c.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(1080, 2400, 30, null))
-        assertEquals(c.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(1080, 2400, 60, null))
-        assertEquals(c.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(3840, 2160, 30, null))
-        assertEquals(c.HEVCMainTierLevel41, LevelSelector.selectHevcMainTierLevel(2560, 16, 30, null))
-        assertNull(LevelSelector.selectHevcMainTierLevel(1920, 1080, 30, setOf(c.HEVCHighTierLevel5)))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4, LevelSelector.selectHevcMainTierLevel(1080, 1920, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, LevelSelector.selectHevcMainTierLevel(1080, 1920, 60, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(1080, 2400, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(1080, 2400, 60, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5, LevelSelector.selectHevcMainTierLevel(3840, 2160, 30, null))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, LevelSelector.selectHevcMainTierLevel(2560, 16, 30, null))
+        assertNull(LevelSelector.selectHevcMainTierLevel(1920, 1080, 30, setOf(MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel5)))
         assertNull(LevelSelector.selectHevcMainTierLevel(1920, 1080, 30, emptySet()))
     }
 
     @Test fun exactAvcAdvertisedMatchAndNoFit() {
-        val selected = LevelSelector.selectAvcLevel(1920, 1080, 30, setOf(c.AVCLevel4, c.AVCLevel42))
-        assertEquals(c.AVCLevel4, selected)
-        assertNull(LevelSelector.selectAvcLevel(1920, 1080, 30, setOf(c.AVCLevel1)))
+        val selected = LevelSelector.selectAvcLevel(1920, 1080, 30, setOf(MediaCodecInfo.CodecProfileLevel.AVCLevel4, MediaCodecInfo.CodecProfileLevel.AVCLevel42))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, selected)
+        assertNull(LevelSelector.selectAvcLevel(1920, 1080, 30, setOf(MediaCodecInfo.CodecProfileLevel.AVCLevel1)))
     }
 
     @Test fun frameDropAndBFramePolicy() {
         assertFalse(EncoderPolicy.allowFrameDropSupported(30))
         assertTrue(EncoderPolicy.allowFrameDropSupported(31))
-        assertNull(EncoderPolicy.resolveMaxBFrames(-1, c.AVCProfileHigh, false))
-        assertEquals(0, EncoderPolicy.resolveMaxBFrames(0, c.AVCProfileBaseline, false))
-        assertEquals(1, EncoderPolicy.resolveMaxBFrames(1, c.AVCProfileHigh, false))
-        assertNull(EncoderPolicy.resolveMaxBFrames(1, c.AVCProfileBaseline, false))
-        assertEquals(1, EncoderPolicy.resolveMaxBFrames(1, c.HEVCProfileMain, true))
-        assertNull(EncoderPolicy.resolveMaxBFrames(1, c.HEVCProfileMain, false))
-        assertNull(EncoderPolicy.resolveMaxBFrames(2, c.AVCProfileHigh, false))
+        assertNull(EncoderPolicy.resolveMaxBFrames(-1, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, false))
+        assertEquals(0, EncoderPolicy.resolveMaxBFrames(0, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, false))
+        assertEquals(1, EncoderPolicy.resolveMaxBFrames(1, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, false))
+        assertNull(EncoderPolicy.resolveMaxBFrames(1, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, false))
+        assertEquals(1, EncoderPolicy.resolveMaxBFrames(1, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, true))
+        assertNull(EncoderPolicy.resolveMaxBFrames(1, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, false))
+        assertNull(EncoderPolicy.resolveMaxBFrames(2, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, false))
     }
 
     private class Fake(
