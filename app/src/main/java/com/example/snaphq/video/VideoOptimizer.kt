@@ -139,60 +139,52 @@ private data class StreamStats(
 )
 
 private object StreamScan {
+    private data class FrameSample(val ptsUs: Long, val bits: Double, val isSync: Boolean)
+
     fun run(context: Context, uri: Uri, videoTrack: Int): StreamStats? {
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(context, uri, null)
             extractor.selectTrack(videoTrack)
-            val ptsList = ArrayList<Long>()
+            val samples = ArrayList<FrameSample>(FpsEstimator.MAX_N + 8)
             val syncPtsList = ArrayList<Long>()
-            val pFrameBits = ArrayList<Double>()
-            val allFrameBits = ArrayList<Double>()
+            var minPtsUs = Long.MAX_VALUE
+            var maxPtsUs = Long.MIN_VALUE
+            var extraSamples = 0
 
             while (true) {
                 val pts = extractor.sampleTime
                 if (pts < 0L) break
                 val size = extractor.sampleSize
                 val flags = extractor.sampleFlags
-                ptsList.add(pts)
-                if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) syncPtsList.add(pts)
-                if (size > 0L) {
-                    val bits = size * 8.0
-                    allFrameBits.add(bits)
-                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0) {
-                        pFrameBits.add(bits)
-                    }
+                val isSync = (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                val bits = if (size > 0L) size * 8.0 else 0.0
+                samples.add(FrameSample(pts, bits, isSync))
+                if (isSync) syncPtsList.add(pts)
+                minPtsUs = minOf(minPtsUs, pts)
+                maxPtsUs = maxOf(maxPtsUs, pts)
+                if (samples.size > FpsEstimator.MAX_N) extraSamples++
+                if (extraSamples >= 8 &&
+                    (samples.size >= FpsEstimator.MAX_N ||
+                        (samples.size >= 5 && maxPtsUs - minPtsUs >= FpsEstimator.MAX_SPAN_US))) {
+                    break
                 }
                 if (!extractor.advance()) break
             }
 
-            if (ptsList.size < 5) return null
-            ptsList.sort()
-            val firstPtsUs = ptsList.first()
-            val deltas = ArrayList<Long>(ptsList.size - 1)
-            for (i in 1 until ptsList.size) {
-                val deltaUs = ptsList[i] - ptsList[i - 1]
-                if (deltaUs > 0L) deltas.add(deltaUs)
-            }
-            if (deltas.size < 4) return null
-            deltas.sort()
-            val stepUs = deltas[deltas.size / 2].toDouble().coerceAtLeast(1_000.0)
-            val srcFps = 1_000_000.0 / stepUs
-            val cleanCount = deltas.count { abs(it - stepUs) <= stepUs * 0.15 }
-            val gridClean = cleanCount.toDouble() / deltas.size.toDouble() >= 0.85
-
-            val bitList = (if (pFrameBits.isNotEmpty()) pFrameBits else allFrameBits).sorted()
-            val pBitsP75 = if (bitList.isEmpty()) {
-                0.0
-            } else {
-                bitList[((bitList.size - 1) * 0.75).toInt()]
-            }
+            if (samples.size < 5) return null
+            val estimate = FpsEstimator.estimate(samples.map { it.ptsUs }) ?: return null
+            val bitSamples = samples.filter { !it.isSync && it.bits > 0.0 }.ifEmpty {
+                samples.filter { it.bits > 0.0 }
+            }.map { it.bits }.sorted()
+            val pBitsP75 = if (bitSamples.isEmpty()) 0.0 else
+                bitSamples[((bitSamples.size - 1) * 0.75).toInt()]
 
             StreamStats(
-                firstPtsUs = firstPtsUs,
-                stepUs = stepUs,
-                srcFps = srcFps,
-                gridClean = gridClean,
+                firstPtsUs = samples.minOf { it.ptsUs },
+                stepUs = estimate.stepUs.coerceAtLeast(1_000.0),
+                srcFps = estimate.fps,
+                gridClean = estimate.gridClean,
                 pBitsP75 = pBitsP75,
                 syncTimesUs = syncPtsList.distinct().sorted().toLongArray()
             )
@@ -203,7 +195,6 @@ private object StreamScan {
         }
     }
 }
-
 private class TemporalProbe(private val size: Int) {
     data class Result(
         val luma: Double,
@@ -3399,7 +3390,6 @@ private class TranscodeSession(
         updateUvBounds()
 
         val textureNs = st.timestamp
-        val textureNs = st.timestamp
         val frameUs = resolveFramePtsUs(decoderPtsUs, textureNs)
         if (frameUs <= lastFrameUs) return
         lastFrameUs = frameUs
@@ -3421,6 +3411,7 @@ private class TranscodeSession(
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
 
+        val textureNs = st.timestamp
         val frameUs = resolveFramePtsUs(decoderPtsUs, textureNs)
         if (frameUs <= lastFrameUs) return
         lastFrameUs = frameUs
