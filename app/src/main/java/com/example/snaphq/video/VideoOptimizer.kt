@@ -924,7 +924,26 @@ void main() {
     float u = abs(d) / max(uSigmaR, 1e-5);
     float phi = (u < 1.0) ? (1.0 - u * u) * (1.0 - u * u) : 0.0;
 
-    float dPerc = abs(d) / max(2.0 * yC, 0.05);
+    float dPerc;
+    if (uThreshSpace != 0) {
+        vec3 okL = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(-1, 0), ivec2(0), maxG1), 0).rgb);
+        vec3 okR = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(1, 0), ivec2(0), maxG1), 0).rgb);
+        vec3 okU = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(0, -1), ivec2(0), maxG1), 0).rgb);
+        vec3 okD = linearSrgbToOklab(texelFetch(uG1Tex, clamp(g1Coord + ivec2(0, 1), ivec2(0), maxG1), 0).rgb);
+        vec3 okMean = (okCenter + okL + okR + okU + okD) * 0.2;
+        vec3 q0 = okCenter - okMean;
+        vec3 q1 = okL - okMean;
+        vec3 q2 = okR - okMean;
+        vec3 q3 = okU - okMean;
+        vec3 q4 = okD - okMean;
+        float varL = (q0.x*q0.x + q1.x*q1.x + q2.x*q2.x + q3.x*q3.x + q4.x*q4.x) * 0.2;
+        float varC = (q0.y*q0.y + q0.z*q0.z + q1.y*q1.y + q1.z*q1.z +
+            q2.y*q2.y + q2.z*q2.z + q3.y*q3.y + q3.z*q3.z +
+            q4.y*q4.y + q4.z*q4.z) * 0.2;
+        dPerc = length(okCenter - okMean) / max(2.0 * sqrt(varL + varC), 0.05);
+    } else {
+        dPerc = abs(d) / max(2.0 * yC, 0.05);
+    }
     float w = deadZoneWeight(dPerc, T, flatK);
     float shadowFineGate = smoothstep(0.18, 0.42, yC);
     float coreK = mix(P3_CORE, P3_CORE_FLAT, flatK);
@@ -1202,22 +1221,25 @@ void main() {
     float m5       = (L + n1 + n2 + n3 + n4) * 0.2;
     float v5       = (L*L + n1*n1 + n2*n2 + n3*n3 + n4*n4) * 0.2 - m5 * m5;
     float sigma = sqrt(max(v5, 0.0));
-    vec3 okCenter = linearToOKLab(c0);
-    vec3 okR = linearToOKLab(sR);
-    vec3 okL = linearToOKLab(sL);
-    vec3 okD = linearToOKLab(sD);
-    vec3 okU = linearToOKLab(sU);
-    vec3 okMean = (okCenter + okR + okL + okD + okU) * 0.2;
-    vec3 od0 = okCenter - okMean;
-    vec3 od1 = okR - okMean;
-    vec3 od2 = okL - okMean;
-    vec3 od3 = okD - okMean;
-    vec3 od4 = okU - okMean;
-    float varL = (od0.x * od0.x + od1.x * od1.x + od2.x * od2.x + od3.x * od3.x + od4.x * od4.x) * 0.2;
-    float varC = (od0.y * od0.y + od0.z * od0.z + od1.y * od1.y + od1.z * od1.z +
-        od2.y * od2.y + od2.z * od2.z + od3.y * od3.y + od3.z * od3.z +
-        od4.y * od4.y + od4.z * od4.z) * 0.2;
-    float thresholdMag = (uThreshSpace != 0) ? sqrt(varL + varC) : 0.0;
+    float thresholdMag = 0.0;
+    if (uThreshSpace != 0) {
+        vec3 okCenter = linearToOKLab(c0);
+        vec3 okR = linearToOKLab(sR);
+        vec3 okL = linearToOKLab(sL);
+        vec3 okD = linearToOKLab(sD);
+        vec3 okU = linearToOKLab(sU);
+        vec3 okMean = (okCenter + okR + okL + okD + okU) * 0.2;
+        vec3 od0 = okCenter - okMean;
+        vec3 od1 = okR - okMean;
+        vec3 od2 = okL - okMean;
+        vec3 od3 = okD - okMean;
+        vec3 od4 = okU - okMean;
+        float varL = (od0.x * od0.x + od1.x * od1.x + od2.x * od2.x + od3.x * od3.x + od4.x * od4.x) * 0.2;
+        float varC = (od0.y * od0.y + od0.z * od0.z + od1.y * od1.y + od1.z * od1.z +
+            od2.y * od2.y + od2.z * od2.z + od3.y * od3.y + od3.z * od3.z +
+            od4.y * od4.y + od4.z * od4.z) * 0.2;
+        thresholdMag = sqrt(varL + varC);
+    }
     float Lg = adaptiveLumaGrade(L, Lb, lumaFine, sigma, thresholdMag, L);
     float ratio = clamp(gamToLin(Lg) / max(Y, 1.0e-4), 0.5, 3.0);
 
