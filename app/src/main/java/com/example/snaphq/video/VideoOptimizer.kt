@@ -57,6 +57,7 @@ import com.example.snaphq.video.LevelSelector
 import com.example.snaphq.video.FpsEstimator
 import com.example.snaphq.video.Phase1BFlags
 import com.example.snaphq.video.TemporalState
+import com.example.snaphq.video.ShotCutTracker
 import com.example.snaphq.video.TransferState
 import com.example.snaphq.video.resolveTransferState
 import com.example.snaphq.video.floorTo8
@@ -210,7 +211,7 @@ private object StreamScan {
         }
     }
 }
-private class TemporalProbe(private val size: Int) {
+private class TemporalProbe(private val size: Int, private val detectCuts: Boolean = false) {
     data class Result(
         val luma: Double,
         val rho: Double,
@@ -222,16 +223,70 @@ private class TemporalProbe(private val size: Int) {
     private var lumaSum = 0.0
     private var frameCount = 0
     private val sads = ArrayList<Float>()
+    private companion object {
+        const val CUT_SCORE_THRESHOLD = 0.18f
+    }
+    private val cutTracker = if (detectCuts) ShotCutTracker(requiredPersistFrames = 2) else null
+    private var lastStableLuma: FloatArray? = null
+    private var candidatePtsUs: Long? = null
+    private val cutPts = if (detectCuts) ArrayList<Long>() else null
 
-    fun push(rgba: ByteArray) {
+    fun confirmedCutPtsUs(): List<Long> = cutPts?.toList() ?: emptyList()
+
+    fun push(rgba: ByteArray, ptsUs: Long = -1L) {
         val pixels = size * size
         if (rgba.size < pixels * 4) return
         val curr = FloatArray(pixels)
         var frameLumaSum = 0.0
-        for (i in 0 until pixels) {
-            val y = (rgba[i * 4].toInt() and 0xFF) / 255.0f
-            curr[i] = y
-            frameLumaSum += y
+        if (detectCuts) {
+            for (i in 0 until pixels) {
+                val base = i * 4
+                val r = (rgba[base].toInt() and 0xFF) / 255.0f
+                val g = (rgba[base + 1].toInt() and 0xFF) / 255.0f
+                val b = (rgba[base + 2].toInt() and 0xFF) / 255.0f
+                val y = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                curr[i] = y
+                frameLumaSum += y
+            }
+        } else {
+            for (i in 0 until pixels) {
+                val y = (rgba[i * 4].toInt() and 0xFF) / 255.0f
+                curr[i] = y
+                frameLumaSum += y
+            }
+        }
+        if (detectCuts) {
+            val stable = lastStableLuma
+            if (stable == null) {
+                lastStableLuma = curr.copyOf()
+            } else if (ptsUs >= 0L) {
+                var cutDiff = 0.0
+                for (i in 0 until pixels) cutDiff += abs(curr[i] - stable[i])
+                val cutScore = (cutDiff / pixels.toDouble()).toFloat().coerceIn(0f, 1f)
+                val tracker = cutTracker!!
+                if (cutScore >= CUT_SCORE_THRESHOLD) {
+                    if (candidatePtsUs == null) candidatePtsUs = ptsUs
+                    if (tracker.update(cutScore, CUT_SCORE_THRESHOLD)) {
+                        val firstCandidatePts = candidatePtsUs!!
+                        val cuts = cutPts!!
+                        if (firstCandidatePts !in cuts) {
+                            cuts.add(firstCandidatePts)
+                            cuts.sort()
+                        }
+                        lastStableLuma = curr.copyOf()
+                        candidatePtsUs = null
+                        tracker.reset()
+                    }
+                } else {
+                    tracker.update(cutScore, CUT_SCORE_THRESHOLD)
+                    candidatePtsUs = null
+                    lastStableLuma = curr.copyOf()
+                }
+            } else {
+                cutTracker!!.reset()
+                candidatePtsUs = null
+                lastStableLuma = curr.copyOf()
+            }
         }
         lumaSum += frameLumaSum / pixels.toDouble()
         frameCount++
@@ -2993,6 +3048,8 @@ private class TranscodeSession(
     private var pingIdx = 0
     private var hasPrevFrame = false
     private val temporalState = TemporalState()
+    private var confirmedCutPtsUs: List<Long> = emptyList()
+    private var nextCutIdx = 0
 
     private var prPosLoc = 0
     private var prTexLoc = 0
@@ -3124,6 +3181,7 @@ private class TranscodeSession(
             setupEglContextOnly()
             setupDecoderSurface()
             createDecoder()
+            if (options.phase1b.statsControllerV2) runTemporalProbe()
             resolveAdaptiveFps()
             prepareAudio()
             createOutput()
@@ -3260,7 +3318,8 @@ private class TranscodeSession(
     }
 
     private fun runTemporalProbe(): TemporalProbe.Result {
-        val probe = TemporalProbe(PROBE_SIZE)
+        val detectCuts = options.phase1b.statsControllerV2
+        val probe = TemporalProbe(PROBE_SIZE, detectCuts = detectCuts)
         val dec = decoder ?: return probe.result()
         val ex = videoExtractor ?: return probe.result()
 
@@ -3343,7 +3402,7 @@ private class TranscodeSession(
                         GLES30.glReadPixels(0, 0, PROBE_SIZE, PROBE_SIZE, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelBuf)
                         pixelBuf.rewind()
                         pixelBuf.get(rgba)
-                        probe.push(rgba)
+                        if (detectCuts) probe.push(rgba, info.presentationTimeUs) else probe.push(rgba)
                         decoded++
                     } else {
                         dec.releaseOutputBuffer(outIdx, false)
@@ -3370,6 +3429,7 @@ private class TranscodeSession(
             } catch (_: Exception) {
             }
         }
+        confirmedCutPtsUs = if (detectCuts) probe.confirmedCutPtsUs() else emptyList()
         return probe.result()
     }
 
@@ -4549,6 +4609,8 @@ private class TranscodeSession(
     }
 
     private fun runDecodeLoop() {
+        temporalState.reset()
+        nextCutIdx = 0
         val dec = decoder!!
         val extractor = videoExtractor!!
         val info = MediaCodec.BufferInfo()
@@ -4719,6 +4781,15 @@ private class TranscodeSession(
             Log.v("SnapHD-pts", "ptsUs=$sourcePtsUs deltaUs=$deltaUs")
         }
         lastSourcePtsUs = sourcePtsUs
+        if (options.phase1b.statsControllerV2 && confirmedCutPtsUs.isNotEmpty()) {
+            var crossedCut = false
+            while (nextCutIdx < confirmedCutPtsUs.size &&
+                sourcePtsUs >= confirmedCutPtsUs[nextCutIdx]) {
+                crossedCut = true
+                nextCutIdx++
+            }
+            if (crossedCut) temporalState.reset()
+        }
         val temporalStep = temporalState.step(sourcePtsUs, "$codedWidth:$codedHeight:$outWidth:$outHeight:$rotation:$hdrType")
         drawColorPass(blendWithHold, temporalStep)
         check(EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)) {
