@@ -112,7 +112,8 @@ object PhotoOptimizer {
         context: Context,
         sourceUri: Uri,
         preset: ColorPreset,
-        onProgress: (Int) -> Unit = {}
+        onProgress: (Int) -> Unit = {},
+        photoParityV2: Boolean = false
     ): Uri {
         onProgress(3)
         val iso = readIso(context, sourceUri)
@@ -125,7 +126,7 @@ object PhotoOptimizer {
         val outBitmap = if (
             bounds.first.toLong() * bounds.second.toLong() > TILE_THRESHOLD_PIXELS
         ) {
-            processTiledSource(context, sourceUri, bounds.first, bounds.second, orientation, iso, scene, preset, onProgress)
+            processTiledSource(context, sourceUri, bounds.first, bounds.second, orientation, iso, scene, preset, onProgress, photoParityV2)
         } else {
             val decoded = decodeSource(context, sourceUri)
             try {
@@ -141,7 +142,8 @@ object PhotoOptimizer {
                     scene = scene,
                     preset = preset,
                     onProgress = onProgress,
-                    gainMap = decoded.gainMap
+                    gainMap = decoded.gainMap,
+                    photoParityV2 = photoParityV2
                 ).execute()
             } finally {
                 if (!decoded.bitmap.isRecycled) decoded.bitmap.recycle()
@@ -241,7 +243,8 @@ object PhotoOptimizer {
 
     private fun processTiledSource(
         context: Context, uri: Uri, width: Int, height: Int, orientation: Int, iso: Int,
-        scene: SceneStats, preset: ColorPreset, onProgress: (Int) -> Unit
+        scene: SceneStats, preset: ColorPreset, onProgress: (Int) -> Unit,
+        photoParityV2: Boolean = false
     ): Bitmap {
         val rawWidth = width and -2
         val rawHeight = height and -2
@@ -285,7 +288,8 @@ object PhotoOptimizer {
                         scene = scene,
                         preset = preset,
                         onProgress = { onProgress(18 + index * 17 + it.coerceIn(0, 10)) },
-                        forceNoClarity = true
+                        forceNoClarity = true,
+                        photoParityV2 = photoParityV2
                     ).execute()
                     val save = canvas.save()
                     canvas.clipRect(core)
@@ -533,7 +537,8 @@ private class PhotoGlSession(
     private val preset: ColorPreset,
     private val onProgress: (Int) -> Unit,
     private val gainMap: PhotoOptimizer.GainMapInput? = null,
-    private val forceNoClarity: Boolean = false
+    private val forceNoClarity: Boolean = false,
+    private val photoParityV2: Boolean = false
 ) {
 
     private companion object {
@@ -974,6 +979,7 @@ private class PhotoGlSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g3Tex)
         setUniform1i(finalGradeProg, "uG3", 3)
         setUniform1i(finalGradeProg, "uVivid", if (vivid) 1 else 0)
+        setUniform1i(finalGradeProg, "uPhotoParityV2", if (vivid && photoParityV2) 1 else 0)
         setUniform1f(finalGradeProg, "uLAvg", scene.lAvg)
         setUniform1f(finalGradeProg, "uL05", scene.l05)
         setUniform1f(finalGradeProg, "uL95", scene.l95)
@@ -1579,6 +1585,7 @@ uniform sampler2D uG1;
 uniform sampler2D uG2;
 uniform sampler2D uG3;
 uniform int uVivid;
+uniform int uPhotoParityV2;
 uniform float uLAvg;
 uniform float uL05;
 uniform float uL95;
@@ -1646,6 +1653,41 @@ float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+float tanhSafe(float x) {
+    float e = exp(-2.0 * min(abs(x), 10.0));
+    return sign(x) * (1.0 - e) / (1.0 + e);
+}
+
+float smoothCap(float d, float posCap, float negCap) {
+    return (d >= 0.0)
+        ? (posCap * tanhSafe(d / max(posCap, 1e-6)))
+        : (negCap * tanhSafe(d / max(negCap, 1e-6)));
+}
+
+bool inGamutStrict(vec3 c) {
+    return all(greaterThanEqual(c, vec3(0.0))) && all(lessThanEqual(c, vec3(1.0)));
+}
+
+vec3 gamutClipOKLabStrict(vec3 lab) {
+    lab.x = clamp(lab.x, 0.0, 1.0);
+    vec3 rgb = okLabToLinear(lab);
+    if (inGamutStrict(rgb)) return rgb;
+    float low = 0.0;
+    float high = 1.0;
+    for (int i = 0; i < 10; ++i) {
+        float mid = 0.5 * (low + high);
+        vec3 candidate = okLabToLinear(vec3(lab.x, lab.yz * mid));
+        if (inGamutStrict(candidate)) low = mid;
+        else high = mid;
+    }
+    return okLabToLinear(vec3(lab.x, lab.yz * low));
+}
+
+float srgbOetfScalar(float c) {
+    c = clamp(c, 0.0, 1.0);
+    return (c < 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     ivec2 max0 = textureSize(uG0, 0) - 1;
@@ -1675,28 +1717,63 @@ void main() {
 
         float daylight = 1.0 - clamp((0.42 - uLAvg) / 0.35, 0.0, 1.0);
         float shadowTail = 1.0 - smoothstep(0.025, 0.12, uL05);
-        float dL = remapBand(b0, mix(1.24, 1.56, daylight), 0.070, L, skin)
-                 + remapBand(b1, mix(1.16, 1.34, daylight), 0.105, L, skin)
-                 + remapBand(b2, 1.14, 0.150, L, skin);
-        float gx = texelFetch(uG0, clamp(coord + ivec2(1,0), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(1,0), ivec2(0), max0), 0).x;
-        float gy = texelFetch(uG0, clamp(coord + ivec2(0,1), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(0,1), ivec2(0), max0), 0).x;
-        dL *= smoothstep(0.0025, 0.018, length(vec2(gx, gy)));
+        if (uPhotoParityV2 == 0) {
+            float dL = remapBand(b0, mix(1.24, 1.56, daylight), 0.070, L, skin)
+                     + remapBand(b1, mix(1.16, 1.34, daylight), 0.105, L, skin)
+                     + remapBand(b2, 1.14, 0.150, L, skin);
+            float gx = texelFetch(uG0, clamp(coord + ivec2(1,0), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(1,0), ivec2(0), max0), 0).x;
+            float gy = texelFetch(uG0, clamp(coord + ivec2(0,1), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(0,1), ivec2(0), max0), 0).x;
+            dL *= smoothstep(0.0025, 0.018, length(vec2(gx, gy)));
 
-        // تعميق الظلال وإزالة الطبقة الرمادية الباهتة بدون طمس السواد
-        float night = clamp((0.34 - uLAvg) / 0.30, 0.0, 1.0) * clamp((uIso - 100.0) / 900.0 + 0.35, 0.0, 1.0);
-        float shadowDepth = -mix(0.048, 0.018, night) * (1.0 - 0.55 * shadowTail) * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
-        // إبراز الميدتون بوضوح مع حماية الإضاءة العالية من الحرق
-        float midPop = mix(0.018, 0.036, daylight) * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
-        float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
+            // تعميق الظلال وإزالة الطبقة الرمادية الباهتة بدون طمس السواد
+            float night = clamp((0.34 - uLAvg) / 0.30, 0.0, 1.0) * clamp((uIso - 100.0) / 900.0 + 0.35, 0.0, 1.0);
+            float shadowDepth = -mix(0.048, 0.018, night) * (1.0 - 0.55 * shadowTail) * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
+            // إبراز الميدتون بوضوح مع حماية الإضاءة العالية من الحرق
+            float midPop = mix(0.018, 0.036, daylight) * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
+            float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
 
-        // تشبع ذكي يعوض فقدان P3 ويحمي ألوان البشرة
-        float neutralGuard = 1.0 - smoothstep(0.008, 0.035, C);
-        float vib = 0.12 + 0.38 * (1.0 - smoothstep(0.14, 0.36, C));
-        vib *= (1.0 - 0.82 * skin) * (1.0 - 0.96 * neutralGuard);
-        vib *= (1.0 - smoothstep(0.89, 0.99, Lout));
+            // تشبع ذكي يعوض فقدان P3 ويحمي ألوان البشرة
+            float neutralGuard = 1.0 - smoothstep(0.008, 0.035, C);
+            float vib = 0.12 + 0.38 * (1.0 - smoothstep(0.14, 0.36, C));
+            vib *= (1.0 - 0.82 * skin) * (1.0 - 0.96 * neutralGuard);
+            vib *= (1.0 - smoothstep(0.89, 0.99, Lout));
 
-        vec2 abOut = ab * (1.0 + vib);
-        linearRgb = gamutCompress(okLabToLinear(vec3(Lout, abOut)));
+            vec2 abOut = ab * (1.0 + vib);
+            linearRgb = gamutCompress(okLabToLinear(vec3(Lout, abOut)));
+        } else {
+            float hueD = abs(atan(sin(h - SKIN_H), cos(h - SKIN_H)));
+            float hueSkin = 1.0 - smoothstep(radians(24.0), radians(48.0), hueD);
+            float cW = smoothstep(0.025, 0.05, C) * (1.0 - smoothstep(0.10, 0.145, C));
+            float lW = smoothstep(0.34, 0.50, L) * (1.0 - smoothstep(0.93, 0.99, L));
+            float skinV2 = hueSkin * cW * lW;
+
+            float dL = remapBand(b0, mix(1.24, 1.56, daylight), 0.070, L, skinV2)
+                     + remapBand(b1, mix(1.16, 1.34, daylight), 0.105, L, skinV2)
+                     + remapBand(b2, 1.14, 0.150, L, skinV2);
+            float gx = texelFetch(uG0, clamp(coord + ivec2(1,0), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(1,0), ivec2(0), max0), 0).x;
+            float gy = texelFetch(uG0, clamp(coord + ivec2(0,1), ivec2(0), max0), 0).x - texelFetch(uG0, clamp(coord - ivec2(0,1), ivec2(0), max0), 0).x;
+            dL *= smoothstep(0.0025, 0.018, length(vec2(gx, gy)));
+
+            float night = clamp((0.34 - uLAvg) / 0.30, 0.0, 1.0) * clamp((uIso - 100.0) / 900.0 + 0.35, 0.0, 1.0);
+            float shadowDepth = -mix(0.048, 0.018, night) * (1.0 - 0.55 * shadowTail) * smoothstep(0.02, 0.14, L) * (1.0 - smoothstep(0.24, 0.46, L));
+            float midPop = mix(0.018, 0.036, daylight) * smoothstep(0.42, 0.62, L) * (1.0 - smoothstep(0.76, 0.95, L));
+
+            float pIn = srgbOetfScalar(clamp(L * L * L, 0.0, 1.0));
+            float hiBlend = smoothstep(0.65, 0.88, pIn);
+            float shBlend = 1.0 - smoothstep(0.10, 0.28, pIn);
+            vec2 caps = mix(vec2(0.040, 0.028), vec2(0.012, 0.006), shBlend);
+            caps = mix(caps, vec2(0.008, 0.012), hiBlend);
+            caps = mix(caps, vec2(0.022, 0.012), skinV2);
+            dL = smoothCap(dL, caps.x, caps.y);
+            float Lout = clamp(L + dL + shadowDepth + midPop, 0.0, 1.0);
+
+            float pOut = srgbOetfScalar(clamp(Lout * Lout * Lout, 0.0, 1.0));
+            float hsGuard = smoothstep(0.03, 0.14, pOut) * (1.0 - smoothstep(0.84, 0.97, pOut));
+            float neutralGuard = 1.0 - smoothstep(0.008, 0.035, C);
+            float rawVib = (0.12 + 0.38 * (1.0 - smoothstep(0.14, 0.36, C))) * hsGuard * (1.0 - 0.96 * neutralGuard);
+            float vib = rawVib * mix(1.0, 0.05, skinV2);
+            linearRgb = gamutClipOKLabStrict(vec3(Lout, ab * (1.0 + vib)));
+        }
     }
 
     float yLinear = dot(linearRgb, vec3(0.2126, 0.7152, 0.0722));
