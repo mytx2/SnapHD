@@ -10,7 +10,7 @@ internal class TemporalState {
         val TAU_SEC: Double = -(1.0 / 30.0) / ln(0.86)
     }
 
-    data class Step(val alpha: Float, val valid: Boolean)
+    data class Step(val alpha: Float, val valid: Boolean, val dtSec: Float = 0f)
 
     private var previousPtsUs: Long? = null
     private var previousFormatKey: Any? = null
@@ -25,12 +25,12 @@ internal class TemporalState {
         val formatChanged = previous != null && previousFormatKey != formatKey
         previousPtsUs = presentationTimeUs
         previousFormatKey = formatKey
-        if (previous == null || formatChanged) return Step(0.14f, false)
+        if (previous == null || formatChanged) return Step(0.14f, false, 0f)
         val dtUs = presentationTimeUs - previous
-        if (dtUs <= 0L || dtUs > MAX_GAP_US) return Step(0.14f, false)
+        if (dtUs <= 0L || dtUs > MAX_GAP_US) return Step(0.14f, false, 0f)
         val dtSec = dtUs / 1_000_000.0
         val alpha = (1.0 - exp(-dtSec / TAU_SEC)).toFloat().coerceIn(0f, 1f)
-        return Step(alpha, true)
+        return Step(alpha, true, dtSec.toFloat())
     }
 }
 
