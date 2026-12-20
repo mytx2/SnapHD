@@ -548,7 +548,7 @@ vec3 hlgToLinear709(vec3 e) {
     vec3 s = mix(hi, lo, step(e, vec3(0.5)));
     float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
     vec3 nits = 1000.0 * pow(max(ys, 1e-4), 0.2) * s;
-    return max(BT2020_TO_709 * (nits / 203.0), vec3(0.0));
+    return BT2020_TO_709 * (nits / 203.0);
 }
 
 float toneCurveC2(float x) {
