@@ -26,6 +26,14 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Install GLSL compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools
+
+      - name: Compile fragment shaders (GLSL ES 3.0)
+        run: python3 scripts/compile_video_shaders.py
+
       - name: Run JVM unit tests
         run: gradle testDebugUnitTest --no-daemon
 
