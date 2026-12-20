@@ -2085,6 +2085,14 @@ private class TranscodeSession(
     private var tsMinAlphaLoc = 0
     private var tsGammaLoc = 0
     private var tsValidLoc = 0
+    private var tsMotionBlurEnabledLoc = -1
+    private var tsThreshSpaceLoc = -1
+    private var recEoEnabledLoc = -1
+    private var recThreshSpaceLoc = -1
+    private var cgChromaSmoothEnabledLoc = -1
+    private var cgToneModeLoc = -1
+    private var cgToneLiftLambdaLoc = -1
+    private var cgThreshSpaceLoc = -1
     private var requestedMaxBFrames: Int = 0
 
     private var bPositionLoc = 0
@@ -2325,6 +2333,9 @@ private class TranscodeSession(
             try {
                 dec.flush()
                 ex.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                temporalState.reset()
+                hasPrevFrame = false
+                pingIdx = 0
                 frameSignal.drainPermits()
             } catch (_: Exception) {
             }
@@ -2807,6 +2818,14 @@ private class TranscodeSession(
         tsMinAlphaLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uMinAlpha")
         tsGammaLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uVarianceGamma")
         tsValidLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uHistoryValid")
+        tsMotionBlurEnabledLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uMotionBlurEnabled")
+        tsThreshSpaceLoc = GLES20.glGetUniformLocation(temporalSsimProgram, "uThreshSpace")
+        recEoEnabledLoc = GLES20.glGetUniformLocation(pyrReconProgram, "uEoEnabled")
+        recThreshSpaceLoc = GLES20.glGetUniformLocation(pyrReconProgram, "uThreshSpace")
+        cgChromaSmoothEnabledLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uChromaSmoothEnabled")
+        cgToneModeLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneMode")
+        cgToneLiftLambdaLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uToneLiftLambda")
+        cgThreshSpaceLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uThreshSpace")
 
         blitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, BLIT_OETF_DITHER_SHADER)
         bPositionLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
@@ -3002,7 +3021,7 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
-    private fun drawColorPass(blendWithHold: Boolean = false) {
+    private fun drawColorPass(blendWithHold: Boolean, temporalStep: TemporalState.Step) {
         val pool = fboPool!!
         val currPingName = if (pingIdx == 0) "ping0" else "ping1"
         val prevPingName = if (pingIdx == 0) "ping1" else "ping0"
@@ -3063,7 +3082,7 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R2"))
-        GLES20.glUniform1f(recGainLoc, 0.06f)
+        GLES20.glUniform1f(recGainLoc, if (options.phase1b.r1Gain) 0.06f else 0.0f)
         GLES20.glUniform1f(recSigmaLoc, 0.08f)
         GLES20.glUniform1f(recSaoLamLoc, 0.024f)
         GLES20.glUniform1f(recClipLoc, 0.055f)
@@ -3084,6 +3103,12 @@ private class TranscodeSession(
         GLES20.glUniform1f(cgMicroLoc, 0.48f)
         GLES20.glUniform1f(cgVibLoc, 0.62f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
+        GLES20.glUniform1i(recEoEnabledLoc, if (options.phase1b.eoCurvature) 1 else 0)
+        GLES20.glUniform1i(recThreshSpaceLoc, options.phase1b.threshSpace)
+        GLES20.glUniform1i(cgChromaSmoothEnabledLoc, if (options.phase1b.chromaSmooth) 1 else 0)
+        GLES20.glUniform1i(cgToneModeLoc, options.phase1b.toneMode)
+        GLES20.glUniform1f(cgToneLiftLambdaLoc, options.phase1b.toneLiftLambda.coerceIn(0f, 1f))
+        GLES20.glUniform1i(cgThreshSpaceLoc, options.phase1b.threshSpace)
         drawQuad(cgPosLoc, cgTexLoc)
 
         pool.beginWrite(currPingName)
@@ -3287,6 +3312,9 @@ private class TranscodeSession(
 
             val outIdx = dec.dequeueOutputBuffer(info, TIMEOUT_US)
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                temporalState.reset()
+                hasPrevFrame = false
+                pingIdx = 0
                 val outFmt = dec.outputFormat
                 if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
                     val outTransfer = outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
@@ -3300,8 +3328,10 @@ private class TranscodeSession(
                 idleLoops = 0
                 val validFrame = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                 val grid = frameGrid2to1
+                val framePtsUs = resolveFramePtsUs(info.presentationTimeUs, 0L)
+                val gridOut = if (grid != null) grid.map(framePtsUs) else null
                 if (validFrame && grid != null) {
-                    val gridOut = grid.map(info.presentationTimeUs)
+                    val mapped = gridOut!!
                     if (useDropBlend) {
                         frameSignal.drainPermits()
                         dec.releaseOutputBuffer(outIdx, true)
@@ -3311,7 +3341,7 @@ private class TranscodeSession(
                         st.getTransformMatrix(texMatrix)
                         updateUvBounds()
                         val textureNs = st.timestamp
-                        val frameUs = if (textureNs > 0L) textureNs / 1_000L else info.presentationTimeUs
+                        val frameUs = resolveFramePtsUs(info.presentationTimeUs, textureNs)
                         if (frameUs > lastFrameUs) {
                             lastFrameUs = frameUs
                             if (gridOriginUs < 0L) {
@@ -3319,19 +3349,19 @@ private class TranscodeSession(
                                 timeBaseUs = frameUs
                                 audioSource?.skipBefore(frameUs)
                             }
-                            if (!gridOut.keep) {
+                            if (!mapped.keep) {
                                 captureHoldFrame()
                             } else {
-                                emitFrame(gridOut.outPtsUs * 1_000L, blendWithHold = holdValid)
+                                emitFrame(mapped.outPtsUs * 1_000L, blendWithHold = holdValid, sourcePtsUs = frameUs)
                                 holdValid = false
                                 emittedFrames++
                                 reportProgress(frameUs)
                             }
                         }
-                    } else if (gridOut.keep) {
+                    } else if (mapped.keep) {
                         frameSignal.drainPermits()
                         dec.releaseOutputBuffer(outIdx, true)
-                        handleGridDecodedFrame(info.presentationTimeUs, gridOut.outPtsUs * 1_000L)
+                        handleGridDecodedFrame(framePtsUs, mapped.outPtsUs * 1_000L)
                     } else {
                         dec.releaseOutputBuffer(outIdx, false)
                     }
@@ -3363,7 +3393,7 @@ private class TranscodeSession(
         updateUvBounds()
 
         val textureNs = st.timestamp
-        val frameUs = if (textureNs > 0L) textureNs / 1_000L else decoderPtsUs
+        val frameUs = resolveFramePtsUs(decoderPtsUs, textureNs)
         if (frameUs <= lastFrameUs) return
         lastFrameUs = frameUs
 
@@ -3372,7 +3402,7 @@ private class TranscodeSession(
             timeBaseUs = frameUs
             audioSource?.skipBefore(frameUs)
         }
-        emitFrame(gridNs, blendWithHold = false)
+        emitFrame(gridNs, blendWithHold = false, sourcePtsUs = frameUs)
         emittedFrames++
         reportProgress(frameUs)
     }
@@ -3384,7 +3414,7 @@ private class TranscodeSession(
         st.getTransformMatrix(texMatrix)
         updateUvBounds()
 
-        val frameUs = decoderPtsUs
+        val frameUs = resolveFramePtsUs(decoderPtsUs, textureNs)
         if (frameUs <= lastFrameUs) return
         lastFrameUs = frameUs
 
@@ -3395,13 +3425,15 @@ private class TranscodeSession(
         }
 
         val relativeNs = (frameUs - gridOriginUs).coerceAtLeast(0L) * 1_000L
-        emitFrame(relativeNs, blendWithHold = false)
+        emitFrame(relativeNs, blendWithHold = false, sourcePtsUs = frameUs)
         emittedFrames++
         reportProgress(frameUs)
     }
 
-    private fun emitFrame(gridNs: Long, blendWithHold: Boolean) {
-        drawColorPass(blendWithHold)
+    private fun emitFrame(gridNs: Long, blendWithHold: Boolean, sourcePtsUs: Long) {
+        val rotation = if (::inputVideoFormat.isInitialized && inputVideoFormat.containsKey(MediaFormat.KEY_ROTATION)) inputVideoFormat.getInteger(MediaFormat.KEY_ROTATION) else 0
+        val temporalStep = temporalState.step(sourcePtsUs, "$codedWidth:$codedHeight:$outWidth:$outHeight:$rotation:$hdrType")
+        drawColorPass(blendWithHold, temporalStep)
         check(EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, gridNs)) {
             "eglPresentationTimeANDROID failed: 0x${EGL14.eglGetError().toString(16)}"
         }
@@ -3410,6 +3442,9 @@ private class TranscodeSession(
         }
         drainVideoEncoder(false)
     }
+
+    private fun resolveFramePtsUs(decoderPtsUs: Long, textureNs: Long): Long =
+        if (decoderPtsUs >= 0L) decoderPtsUs else textureNs / 1_000L
 
     private fun reportProgress(currentPtsUs: Long) {
         if (durationUs <= 0L) return
