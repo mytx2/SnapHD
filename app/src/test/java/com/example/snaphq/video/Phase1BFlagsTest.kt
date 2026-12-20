@@ -14,6 +14,7 @@ class Phase1BFlagsTest {
         assertFalse(f.broadContrast); assertEquals(1.0f, f.broadStrength, 0f)
         assertFalse(f.statsControllerV2); assertFalse(f.preGradeTemporal)
         assertFalse(f.textureConfidenceV2); assertFalse(f.finalAcutance)
+        assertFalse(f.colorModelV2); assertFalse(f.photoParityV2)
     }
     @Test fun jsonIncludesNewFlagsAndPresetsAreExact() {
         val json = Phase1BFlags.PILOT_V1.toJson()
@@ -46,5 +47,23 @@ class Phase1BFlagsTest {
         assertEquals(1.0f, Phase1BFlags.PILOT_V3.broadStrength, 0f)
         assertEquals(2, Phase1BFlags.PILOT_V3.toneMode)
         assertEquals(1, Phase1BFlags.PILOT_V3.appearanceMode)
+        assertFalse(Phase1BFlags.PILOT_V3.colorModelV2)
+        assertFalse(Phase1BFlags.PILOT_V3.photoParityV2)
+        assertTrue(Phase1BFlags.PILOT_V4.colorModelV2)
+        assertTrue(Phase1BFlags.PILOT_V4.photoParityV2)
+        assertEquals(Phase1BFlags.PILOT_V3, Phase1BFlags.PILOT_V4.copy(colorModelV2 = false, photoParityV2 = false))
+        assertTrue(Phase1BFlags.PILOT_V4.toJson().contains("\"colorModelV2\":true"))
+        assertTrue(Phase1BFlags.PILOT_V4.toJson().contains("\"photoParityV2\":true"))
+        listOf(
+            Phase1BFlags.LEGACY,
+            Phase1BFlags.DIAG_TONE1,
+            Phase1BFlags.PILOT_V1,
+            Phase1BFlags.PILOT_TONE2,
+            Phase1BFlags.PILOT_V2,
+            Phase1BFlags.PILOT_V3
+        ).forEach { prior ->
+            assertFalse(prior.colorModelV2)
+            assertFalse(prior.photoParityV2)
+        }
     }
 }

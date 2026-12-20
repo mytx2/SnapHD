@@ -20,7 +20,9 @@ public data class Phase1BFlags(
     val statsControllerV2: Boolean = false,
     val preGradeTemporal: Boolean = false,
     val textureConfidenceV2: Boolean = false,
-    val finalAcutance: Boolean = false
+    val finalAcutance: Boolean = false,
+    val colorModelV2: Boolean = false,
+    val photoParityV2: Boolean = false
 ) {
     companion object {
         val LEGACY = Phase1BFlags()
@@ -34,11 +36,12 @@ public data class Phase1BFlags(
             textureConfidenceV2 = true,
             finalAcutance = true
         )
+        val PILOT_V4 = PILOT_V3.copy(colorModelV2 = true, photoParityV2 = true)
     }
 
     fun toJson(): String {
         val lambda = toneLiftLambda.coerceIn(0f, 1f)
-        return """{"wiener7Tap":$wiener7Tap,"motionBlur":$motionBlur,"chromaSmooth":$chromaSmooth,"eoCurvature":$eoCurvature,"r1Gain":$r1Gain,"toneMode":$toneMode,"toneLiftLambda":$lambda,"threshSpace":$threshSpace,"maxBFrames":$maxBFrames,"transferContractV2":$transferContractV2,"transportPolicyV2":$transportPolicyV2,"disableWienerMeanBlur":$disableWienerMeanBlur,"appearanceMode":$appearanceMode,"toneStrength":$toneStrength,"broadContrast":$broadContrast,"broadStrength":$broadStrength,"statsControllerV2":$statsControllerV2,"preGradeTemporal":$preGradeTemporal,"textureConfidenceV2":$textureConfidenceV2,"finalAcutance":$finalAcutance}"""
+        return """{"wiener7Tap":$wiener7Tap,"motionBlur":$motionBlur,"chromaSmooth":$chromaSmooth,"eoCurvature":$eoCurvature,"r1Gain":$r1Gain,"toneMode":$toneMode,"toneLiftLambda":$lambda,"threshSpace":$threshSpace,"maxBFrames":$maxBFrames,"transferContractV2":$transferContractV2,"transportPolicyV2":$transportPolicyV2,"disableWienerMeanBlur":$disableWienerMeanBlur,"appearanceMode":$appearanceMode,"toneStrength":$toneStrength,"broadContrast":$broadContrast,"broadStrength":$broadStrength,"statsControllerV2":$statsControllerV2,"preGradeTemporal":$preGradeTemporal,"textureConfidenceV2":$textureConfidenceV2,"finalAcutance":$finalAcutance,"colorModelV2":$colorModelV2,"photoParityV2":$photoParityV2}"""
     }
 }
 
