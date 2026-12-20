@@ -9,6 +9,9 @@ SOURCE = Path("app/src/main/java/com/example/snaphq/video/VideoOptimizer.kt")
 NAMES = (
     "PYR_RECON_BAND_SHADER",
     "CLARITY_GRADE_SHADER",
+    "GUIDED_BF_INIT_SHADER",
+    "GUIDED_BF_BOX_SHADER",
+    "GUIDED_BF_COMBINE_SHADER",
     "TEMPORAL_SSIM_SHADER",
 )
 

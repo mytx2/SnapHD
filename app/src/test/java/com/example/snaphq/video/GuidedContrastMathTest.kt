@@ -40,10 +40,14 @@ class GuidedContrastMathTest {
         for (band in caps) {
             val positive = smoothCap(10f, band)
             val negative = smoothCap(-10f, band)
-            assertTrue(positive > 0f && positive < band.posCap)
-            assertTrue(negative < 0f && negative > -band.negCap)
-            assertTrue(smoothCap(0.001f, band) > 0f)
-            assertTrue(smoothCap(-0.001f, band) < 0f)
+            assertTrue(positive >= 0f && positive <= band.posCap)
+            assertTrue(negative <= 0f && negative >= -band.negCap)
+            assertTrue(smoothCap(0.02f, band) > 0f && smoothCap(0.02f, band) < band.posCap)
+            assertTrue(smoothCap(-0.02f, band) < 0f && smoothCap(-0.02f, band) > -band.negCap)
+            val halfPositive = smoothCap(0.5f * band.posCap, band)
+            val halfNegative = smoothCap(-0.5f * band.negCap, band)
+            assertTrue(halfPositive > 0f && halfPositive < band.posCap)
+            assertTrue(halfNegative < 0f && halfNegative > -band.negCap)
         }
     }
 

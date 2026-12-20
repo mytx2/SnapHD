@@ -1,6 +1,7 @@
 package com.example.snaphq
 
 import com.example.snaphq.video.RadianceToneMath
+import com.example.snaphq.video.quarterRadii
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.SurfaceTexture
@@ -347,13 +348,15 @@ private data class AliasPass(val id: String, val reads: List<String>, val write:
 
 private class V8FboAliasPlan private constructor(
     val slotOf: Map<String, Int>,
-    val slotDims: List<IntArray>
+    val slotDims: List<IntArray>,
+    val slotLinear: BooleanArray
 ) {
     companion object {
         fun build(
             passes: List<AliasPass>,
             dims: Map<String, IntArray>,
-            pinned: Set<String> = emptySet()
+            pinned: Set<String> = emptySet(),
+            linearSlots: Set<String> = emptySet()
         ): V8FboAliasPlan {
             val first = HashMap<String, Int>()
             val last = HashMap<String, Int>()
@@ -379,6 +382,7 @@ private class V8FboAliasPlan private constructor(
             )
             val slotLast = ArrayList<Int>()
             val slotDims = ArrayList<IntArray>()
+            val slotLinear = ArrayList<Boolean>()
             val slotOf = HashMap<String, Int>()
 
             for (name in order) {
@@ -387,18 +391,20 @@ private class V8FboAliasPlan private constructor(
                 var best = -1
                 for (s in slotDims.indices) {
                     if (slotDims[s][0] != d[0] || slotDims[s][1] != d[1]) continue
+                    if (slotLinear[s] != (name in linearSlots)) continue
                     if (slotLast[s] >= f) continue
                     if (best < 0 || slotLast[s] > slotLast[best]) best = s
                 }
                 if (best < 0) {
                     best = slotDims.size
                     slotDims += d
+                    slotLinear += (name in linearSlots)
                     slotLast += -1
                 }
                 slotLast[best] = last[name]!!
                 slotOf[name] = best
             }
-            return V8FboAliasPlan(slotOf, slotDims)
+            return V8FboAliasPlan(slotOf, slotDims, BooleanArray(slotLinear.size) { slotLinear[it] })
         }
     }
 }
@@ -418,8 +424,9 @@ private class FboPool(private val plan: V8FboAliasPlan) {
             val w = plan.slotDims[s][0]
             val h = plan.slotDims[s][1]
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[s])
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            val filter = if (plan.slotLinear[s]) GLES30.GL_LINEAR else GLES30.GL_NEAREST
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, filter)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, filter)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexImage2D(
@@ -985,6 +992,80 @@ void main() {
 }
 """.trimIndent()
 
+
+private val GUIDED_BF_INIT_SHADER = """
+#version 300 es
+precision highp float;
+in vec2 vTexCoord;
+out vec4 fragColor;
+uniform sampler2D uSrc;
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+float srgbOetf(float y) {
+    float v = clamp(y, 0.0, 1.0);
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+void main() {
+    vec3 c = texture(uSrc, vTexCoord).rgb;
+    float P = srgbOetf(clamp(dot(c, LUMA709), 0.0, 1.0));
+    fragColor = vec4(P, P * P, 0.0, 1.0);
+}
+""".trimIndent()
+
+private val GUIDED_BF_BOX_SHADER = """
+#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vTexCoord;
+out vec4 fragColor;
+uniform sampler2D uSrc;
+uniform int uDir;
+uniform int uRadius;
+uniform int uSolveAB;
+uniform float uEps;
+void main() {
+    ivec2 size = textureSize(uSrc, 0);
+    int r = clamp(uRadius, 0, 32);
+    vec2 texel = 1.0 / vec2(size);
+    vec4 sum = vec4(0.0);
+    float count = 0.0;
+    for (int i = -32; i <= 32; ++i) {
+        if (abs(i) > r) continue;
+        vec2 offset = (uDir == 0)
+            ? vec2(float(i) * texel.x, 0.0)
+            : vec2(0.0, float(i) * texel.y);
+        sum += texture(uSrc, clamp(vTexCoord + offset, vec2(0.0), vec2(1.0)));
+        count += 1.0;
+    }
+    vec4 mean = sum / max(count, 1.0);
+    if (uSolveAB == 1) {
+        float variance = max(mean.y - mean.x * mean.x, 0.0);
+        float a = variance / (variance + max(uEps, 1.0e-6));
+        float b = mean.x * (1.0 - a);
+        fragColor = vec4(a, b, 0.0, 1.0);
+    } else {
+        fragColor = vec4(mean.xy, 0.0, 1.0);
+    }
+}
+""".trimIndent()
+
+private val GUIDED_BF_COMBINE_SHADER = """
+#version 300 es
+precision highp float;
+in vec2 vTexCoord;
+out vec4 fragColor;
+uniform sampler2D uM1;
+uniform sampler2D uM2;
+uniform sampler2D uM3;
+void main() {
+    vec2 m1 = texture(uM1, vTexCoord).xy;
+    vec2 m2 = texture(uM2, vTexCoord).xy;
+    vec2 m3 = texture(uM3, vTexCoord).xy;
+    float aEff = 0.12 + 0.18 * m1.x - 0.06 * m2.x - 0.24 * m3.x;
+    float bEff = 0.18 * m1.y - 0.06 * m2.y - 0.24 * m3.y;
+    fragColor = vec4(aEff, bEff, 0.0, 1.0);
+}
+""".trimIndent()
+
 private val CLARITY_GRADE_SHADER = """
 #version 300 es
 precision highp float;
@@ -1010,6 +1091,9 @@ uniform float uToneKnotsX[13];
 uniform float uToneKnotsY[13];
 uniform float uToneTangents[13];
 uniform int uThreshSpace;
+uniform int uBroadContrast;
+uniform float uBroadStrength;
+uniform sampler2D uBfEff;
 
 const vec3  LUMA709       = vec3(0.2126, 0.7152, 0.0722);
 const float K_JND_SCALE   = 0.45;
@@ -1096,6 +1180,15 @@ float srgbOetf(float y) {
 float srgbEotf(float p) {
     float v = clamp(p, 0.0, 1.0);
     return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+float tanhSafe(float x) {
+    float e = exp(-2.0 * min(abs(x), 10.0));
+    return sign(x) * (1.0 - e) / (1.0 + e);
+}
+float smoothCap(float d, float posCap, float negCap) {
+    return (d >= 0.0)
+        ? (posCap * tanhSafe(d / max(posCap, 1.0e-6)))
+        : (negCap * tanhSafe(d / max(negCap, 1.0e-6)));
 }
 float evalToneSpline(float p) {
     float x = clamp(p, 0.0, 1.0);
@@ -1289,6 +1382,27 @@ void main() {
     }
     float Lg = adaptiveLumaGrade(L, Lb, lumaFine, sigma, thresholdMag, L);
     float ratio = clamp(gamToLin(Lg) / max(Y, 1.0e-4), 0.5, 3.0);
+    if (uBroadContrast == 1 && Y > 1.0e-6 && Y < 1.0) {
+        float P = srgbOetf(clamp(Y, 0.0, 1.0));
+        vec2 broadAB = texture(uBfEff, vTexCoord).xy;
+        float hiM = 1.0 - smoothstep(0.84, 0.98, P);
+        float toeM = smoothstep(0.02, 0.10, P);
+        float edgeM = 1.0 - smoothstep(0.10, 0.30, sigma);
+        float M = hiM * toeM * edgeM;
+        vec3 broadLab = linearToOKLab(c0);
+        float broadC = length(broadLab.yz);
+        float broadH = atan(broadLab.z, broadLab.y + 1.0e-7);
+        float skinMask = skinWeight(broadLab.x, broadC, broadH);
+        float highlightBlend = smoothstep(0.65, 0.88, P);
+        float shadowBlend = 1.0 - smoothstep(0.10, 0.28, P);
+        vec2 regionCaps = mix(vec2(0.040, 0.028), vec2(0.012, 0.006), shadowBlend);
+        regionCaps = mix(regionCaps, vec2(0.008, 0.012), highlightBlend);
+        regionCaps = mix(regionCaps, vec2(0.022, 0.012), skinMask);
+        float dP = smoothCap((broadAB.x * P + broadAB.y) * M *
+            clamp(uBroadStrength, 0.0, 2.0), regionCaps.x, regionCaps.y);
+        float pNew = clamp(P + dP, 0.0, 1.0);
+        ratio = clamp(ratio * (srgbEotf(pNew) / max(Y, 1.0e-6)), 0.5, 3.0);
+    }
 
     vec3 mnN = min(min(sR, sL), min(sD, sU)) * ratio;
     vec3 mxN = max(max(sR, sL), max(sD, sU)) * ratio;
@@ -2157,6 +2271,9 @@ private class TranscodeSession(
     private var pyrLapProgram = 0
     private var pyrReconProgram = 0
     private var clarityGradeProgram = 0
+    private var bfInitProgram = 0
+    private var bfBoxProgram = 0
+    private var bfCombineProgram = 0
     private var temporalSsimProgram = 0
     private var blitProgram = 0
 
@@ -2230,6 +2347,24 @@ private class TranscodeSession(
     private var cgMicroLoc = 0
     private var cgVibLoc = 0
     private var cgShadowLoc = 0
+    private var cgBroadContrastLoc = -1
+    private var cgBroadStrengthLoc = -1
+    private var cgBfEffLoc = -1
+    private var bfInitPosLoc = 0
+    private var bfInitTexLoc = 0
+    private var bfInitSrcLoc = 0
+    private var bfBoxPosLoc = 0
+    private var bfBoxTexLoc = 0
+    private var bfBoxSrcLoc = 0
+    private var bfBoxDirLoc = 0
+    private var bfBoxRadiusLoc = 0
+    private var bfBoxSolveLoc = 0
+    private var bfBoxEpsLoc = 0
+    private var bfCombinePosLoc = 0
+    private var bfCombineTexLoc = 0
+    private var bfCombineM1Loc = 0
+    private var bfCombineM2Loc = 0
+    private var bfCombineM3Loc = 0
 
     private var tsPosLoc = 0
     private var tsTexLoc = 0
@@ -3018,6 +3153,29 @@ private class TranscodeSession(
         cgMicroLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uMicroContrast")
         cgVibLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uVibrancy")
         cgShadowLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uShadowLift")
+        cgBroadContrastLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uBroadContrast")
+        cgBroadStrengthLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uBroadStrength")
+        cgBfEffLoc = GLES20.glGetUniformLocation(clarityGradeProgram, "uBfEff")
+        if (options.phase1b.broadContrast) {
+            bfInitProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, GUIDED_BF_INIT_SHADER)
+            bfInitPosLoc = GLES20.glGetAttribLocation(bfInitProgram, "aPosition")
+            bfInitTexLoc = GLES20.glGetAttribLocation(bfInitProgram, "aTextureCoord")
+            bfInitSrcLoc = GLES20.glGetUniformLocation(bfInitProgram, "uSrc")
+            bfBoxProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, GUIDED_BF_BOX_SHADER)
+            bfBoxPosLoc = GLES20.glGetAttribLocation(bfBoxProgram, "aPosition")
+            bfBoxTexLoc = GLES20.glGetAttribLocation(bfBoxProgram, "aTextureCoord")
+            bfBoxSrcLoc = GLES20.glGetUniformLocation(bfBoxProgram, "uSrc")
+            bfBoxDirLoc = GLES20.glGetUniformLocation(bfBoxProgram, "uDir")
+            bfBoxRadiusLoc = GLES20.glGetUniformLocation(bfBoxProgram, "uRadius")
+            bfBoxSolveLoc = GLES20.glGetUniformLocation(bfBoxProgram, "uSolveAB")
+            bfBoxEpsLoc = GLES20.glGetUniformLocation(bfBoxProgram, "uEps")
+            bfCombineProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, GUIDED_BF_COMBINE_SHADER)
+            bfCombinePosLoc = GLES20.glGetAttribLocation(bfCombineProgram, "aPosition")
+            bfCombineTexLoc = GLES20.glGetAttribLocation(bfCombineProgram, "aTextureCoord")
+            bfCombineM1Loc = GLES20.glGetUniformLocation(bfCombineProgram, "uM1")
+            bfCombineM2Loc = GLES20.glGetUniformLocation(bfCombineProgram, "uM2")
+            bfCombineM3Loc = GLES20.glGetUniformLocation(bfCombineProgram, "uM3")
+        }
 
         temporalSsimProgram = GlUtil.createProgram(SCREEN_VERTEX_SHADER, TEMPORAL_SSIM_SHADER)
         tsPosLoc = GLES20.glGetAttribLocation(temporalSsimProgram, "aPosition")
@@ -3069,6 +3227,13 @@ private class TranscodeSession(
             put("ping0", intArrayOf(outWidth, outHeight))
             put("ping1", intArrayOf(outWidth, outHeight))
             if (useDropBlend) put("hold", intArrayOf(outWidth, outHeight))
+            if (options.phase1b.broadContrast) {
+                val qw = maxOf(1, outWidth / 4)
+                val qh = maxOf(1, outHeight / 4)
+                for (name in listOf("bfSrc", "bfTmp", "bfAB", "bfM1", "bfM2", "bfM3", "bfEff")) {
+                    put(name, intArrayOf(qw, qh))
+                }
+            }
         }
 
         val passes = if (useWiener) {
@@ -3087,6 +3252,34 @@ private class TranscodeSession(
                 AliasPass("L0", listOf("G0W", "G1"), "L0"),
                 AliasPass("R2", listOf("L2", "G3", "L0", "G1"), "R2"),
                 AliasPass("R1", listOf("L1", "R2", "L0", "G1"), "R1"),
+                AliasPass("bf_init", listOf("G0W"), "bfSrc"),
+                AliasPass("bf_ph1", listOf("bfSrc"), "bfTmp"),
+                AliasPass("bf_pv1", listOf("bfTmp"), "bfAB"),
+                AliasPass("bf_ah1", listOf("bfAB"), "bfTmp"),
+                AliasPass("bf_av1", listOf("bfTmp"), "bfM1"),
+                AliasPass("bf_ph2", listOf("bfSrc"), "bfTmp"),
+                AliasPass("bf_pv2", listOf("bfTmp"), "bfAB"),
+                AliasPass("bf_ah2", listOf("bfAB"), "bfTmp"),
+                AliasPass("bf_av2", listOf("bfTmp"), "bfM2"),
+                AliasPass("bf_ph3", listOf("bfSrc"), "bfTmp"),
+                AliasPass("bf_pv3", listOf("bfTmp"), "bfAB"),
+                AliasPass("bf_ah3", listOf("bfAB"), "bfTmp"),
+                AliasPass("bf_av3", listOf("bfTmp"), "bfM3"),
+                AliasPass("bf_combine", listOf("bfM1", "bfM2", "bfM3"), "bfEff"),
+                AliasPass("bf_init", listOf("G0"), "bfSrc"),
+                AliasPass("bf_ph1", listOf("bfSrc"), "bfTmp"),
+                AliasPass("bf_pv1", listOf("bfTmp"), "bfAB"),
+                AliasPass("bf_ah1", listOf("bfAB"), "bfTmp"),
+                AliasPass("bf_av1", listOf("bfTmp"), "bfM1"),
+                AliasPass("bf_ph2", listOf("bfSrc"), "bfTmp"),
+                AliasPass("bf_pv2", listOf("bfTmp"), "bfAB"),
+                AliasPass("bf_ah2", listOf("bfAB"), "bfTmp"),
+                AliasPass("bf_av2", listOf("bfTmp"), "bfM2"),
+                AliasPass("bf_ph3", listOf("bfSrc"), "bfTmp"),
+                AliasPass("bf_pv3", listOf("bfTmp"), "bfAB"),
+                AliasPass("bf_ah3", listOf("bfAB"), "bfTmp"),
+                AliasPass("bf_av3", listOf("bfTmp"), "bfM3"),
+                AliasPass("bf_combine", listOf("bfM1", "bfM2", "bfM3"), "bfEff"),
                 AliasPass("R0", listOf("L0", "R1"), "work"),
                 AliasPass("post0", listOf("work", "ping0"), "ping1")
             )
@@ -3112,8 +3305,10 @@ private class TranscodeSession(
             add("ping0")
             add("ping1")
             if (useDropBlend) add("hold")
+            if (options.phase1b.broadContrast) add("bfEff")
         }
-        val plan = V8FboAliasPlan.build(passes, dims, pinned)
+        val linearSlots = if (options.phase1b.broadContrast) setOf("bfEff") else emptySet()
+        val plan = V8FboAliasPlan.build(passes, dims, pinned, linearSlots)
         fboPool = FboPool(plan).also { it.create() }
 
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
@@ -3236,6 +3431,54 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
+
+    private fun runGuidedContrastPasses(sourceName: String) {
+        val pool = fboPool!!
+        val radii = quarterRadii(outWidth, outHeight)
+        pool.beginWrite("bfSrc")
+        GLES20.glUseProgram(bfInitProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(sourceName))
+        GLES20.glUniform1i(bfInitSrcLoc, 0)
+        drawQuad(bfInitPosLoc, bfInitTexLoc)
+        fun boxPass(srcName: String, dstName: String, dir: Int, radius: Int, solveAB: Boolean) {
+            pool.beginWrite(dstName)
+            GLES20.glUseProgram(bfBoxProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf(srcName))
+            GLES20.glUniform1i(bfBoxSrcLoc, 0)
+            GLES20.glUniform1i(bfBoxDirLoc, dir)
+            GLES20.glUniform1i(bfBoxRadiusLoc, radius.coerceIn(0, 32))
+            GLES20.glUniform1i(bfBoxSolveLoc, if (solveAB) 1 else 0)
+            GLES20.glUniform1f(bfBoxEpsLoc, 0.01f)
+            drawQuad(bfBoxPosLoc, bfBoxTexLoc)
+        }
+        fun scale(radius: Int, dst: String) {
+            boxPass("bfSrc", "bfTmp", 0, radius, false)
+            boxPass("bfTmp", "bfAB", 1, radius, true)
+            boxPass("bfAB", "bfTmp", 0, radius, false)
+            boxPass("bfTmp", dst, 1, radius, false)
+        }
+        scale(radii.r1, "bfM1")
+        scale(radii.r2, "bfM2")
+        scale(radii.r3, "bfM3")
+        pool.beginWrite("bfEff")
+        GLES20.glUseProgram(bfCombineProgram)
+        for (i in 0..2) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("bfM" + (i + 1)))
+        }
+        GLES20.glUniform1i(bfCombineM1Loc, 0)
+        GLES20.glUniform1i(bfCombineM2Loc, 1)
+        GLES20.glUniform1i(bfCombineM3Loc, 2)
+        drawQuad(bfCombinePosLoc, bfCombineTexLoc)
+        for (i in 0..2) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + i)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
     private fun drawColorPass(blendWithHold: Boolean, temporalStep: TemporalState.Step) {
         val pool = fboPool!!
         val currPingName = if (pingIdx == 0) "ping0" else "ping1"
@@ -3287,7 +3530,7 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("G1"))
         GLES20.glUniform1i(recG1Loc, 3)
-        GLES20.glUniform1f(recGainLoc, 0.26f)
+        GLES20.glUniform1f(recGainLoc, if (options.phase1b.broadContrast) 0.10f else 0.26f)
         GLES20.glUniform1i(recEoEnabledLoc, if (options.phase1b.eoCurvature) 1 else 0)
         GLES20.glUniform1i(recThreshSpaceLoc, options.phase1b.threshSpace)
         GLES20.glUniform1f(recSigmaLoc, 0.12f)
@@ -3303,13 +3546,14 @@ private class TranscodeSession(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("L1"))
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R2"))
-        GLES20.glUniform1f(recGainLoc, if (options.phase1b.r1Gain) 0.06f else 0.0f)
+        GLES20.glUniform1f(recGainLoc, if (!options.phase1b.r1Gain) 0.0f else if (options.phase1b.broadContrast) 0.05f else 0.06f)
         GLES20.glUniform1f(recSigmaLoc, 0.08f)
         GLES20.glUniform1f(recSaoLamLoc, 0.024f)
         GLES20.glUniform1f(recClipLoc, 0.055f)
         GLES30.glUniform1i(recLevelLoc, 1)
         drawQuad(recPosLoc, recTexLoc)
 
+        if (options.phase1b.broadContrast) runGuidedContrastPasses(pyramidSource)
         pool.beginWrite("work")
         GLES20.glUseProgram(clarityGradeProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -3318,10 +3562,17 @@ private class TranscodeSession(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("R1"))
         GLES20.glUniform1i(cgR1Loc, 1)
-        GLES20.glUniform1f(cgGain0Loc, 0.09f)
+        GLES20.glUniform1i(cgBroadContrastLoc, if (options.phase1b.broadContrast) 1 else 0)
+        GLES20.glUniform1f(cgBroadStrengthLoc, options.phase1b.broadStrength)
+        if (options.phase1b.broadContrast) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pool.texOf("bfEff"))
+            GLES20.glUniform1i(cgBfEffLoc, 2)
+        }
+        GLES20.glUniform1f(cgGain0Loc, if (options.phase1b.broadContrast) 0.06f else 0.09f)
         GLES20.glUniform1f(cgSigma0Loc, 0.14f)
         GLES20.glUniform1f(cgNoiseLoc, 0.012f)
-        GLES20.glUniform1f(cgMicroLoc, 0.48f)
+        GLES20.glUniform1f(cgMicroLoc, if (options.phase1b.broadContrast) 0.16f else 0.48f)
         GLES20.glUniform1f(cgVibLoc, 0.62f)
         GLES20.glUniform1f(cgShadowLoc, 0.18f)
         GLES20.glUniform1i(cgChromaSmoothEnabledLoc, if (options.phase1b.chromaSmooth) 1 else 0)
@@ -3721,7 +3972,8 @@ private class TranscodeSession(
         try {
             val progs = intArrayOf(
                 probeProgram, preSdrProgram, wienerProgram, pyrReduceProgram, pyrLapProgram,
-                pyrReconProgram, clarityGradeProgram, temporalSsimProgram, blitProgram
+                pyrReconProgram, clarityGradeProgram, bfInitProgram, bfBoxProgram,
+                bfCombineProgram, temporalSsimProgram, blitProgram
             )
             for (p in progs) if (p != 0) GLES20.glDeleteProgram(p)
             if (oesTextureId != 0) GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
@@ -3732,6 +3984,7 @@ private class TranscodeSession(
         fboPool = null
         probeProgram = 0; preSdrProgram = 0; wienerProgram = 0; pyrReduceProgram = 0
         pyrLapProgram = 0; pyrReconProgram = 0; clarityGradeProgram = 0
+        bfInitProgram = 0; bfBoxProgram = 0; bfCombineProgram = 0
         temporalSsimProgram = 0; blitProgram = 0
         oesTextureId = 0; probeFbo = 0; probeTex = 0
 
